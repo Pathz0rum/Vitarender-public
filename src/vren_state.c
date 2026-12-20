@@ -1,0 +1,1534 @@
+#include "vren_internal.h"
+
+#include <arm_neon.h>
+#include <stdlib.h>
+#include <string.h>
+
+/*
+ * VitaRender pipeline state machine, buffer objects, uniforms, sampler binding,
+ * and draw submission directly targeting SceGxm.
+ */
+
+static SceGxmDepthFunc mapDepthFunc(GLenum f) {
+    switch (f) {
+        case GL_NEVER:    return SCE_GXM_DEPTH_FUNC_NEVER;
+        case GL_LESS:     return SCE_GXM_DEPTH_FUNC_LESS;
+        case GL_EQUAL:    return SCE_GXM_DEPTH_FUNC_EQUAL;
+        case GL_LEQUAL:   return SCE_GXM_DEPTH_FUNC_LESS_EQUAL;
+        case GL_GREATER:  return SCE_GXM_DEPTH_FUNC_GREATER;
+        case GL_NOTEQUAL: return SCE_GXM_DEPTH_FUNC_NOT_EQUAL;
+        case GL_GEQUAL:   return SCE_GXM_DEPTH_FUNC_GREATER_EQUAL;
+        case GL_ALWAYS:   return SCE_GXM_DEPTH_FUNC_ALWAYS;
+        default:          return SCE_GXM_DEPTH_FUNC_LESS;
+    }
+}
+
+static SceGxmStencilFunc mapStencilFunc(GLenum f) {
+    switch (f) {
+        case GL_NEVER:    return SCE_GXM_STENCIL_FUNC_NEVER;
+        case GL_LESS:     return SCE_GXM_STENCIL_FUNC_LESS;
+        case GL_EQUAL:    return SCE_GXM_STENCIL_FUNC_EQUAL;
+        case GL_LEQUAL:   return SCE_GXM_STENCIL_FUNC_LESS_EQUAL;
+        case GL_GREATER:  return SCE_GXM_STENCIL_FUNC_GREATER;
+        case GL_NOTEQUAL: return SCE_GXM_STENCIL_FUNC_NOT_EQUAL;
+        case GL_GEQUAL:   return SCE_GXM_STENCIL_FUNC_GREATER_EQUAL;
+        case GL_ALWAYS:
+        default:          return SCE_GXM_STENCIL_FUNC_ALWAYS;
+    }
+}
+
+static SceGxmStencilOp mapStencilOp(GLenum op) {
+    switch (op) {
+        case GL_ZERO:      return SCE_GXM_STENCIL_OP_ZERO;
+        case GL_REPLACE:   return SCE_GXM_STENCIL_OP_REPLACE;
+        case GL_INCR:      return SCE_GXM_STENCIL_OP_INCR;
+        case GL_DECR:      return SCE_GXM_STENCIL_OP_DECR;
+        case GL_INVERT:    return SCE_GXM_STENCIL_OP_INVERT;
+        case GL_INCR_WRAP: return SCE_GXM_STENCIL_OP_INCR_WRAP;
+        case GL_DECR_WRAP: return SCE_GXM_STENCIL_OP_DECR_WRAP;
+        case GL_KEEP:
+        default:           return SCE_GXM_STENCIL_OP_KEEP;
+    }
+}
+
+static SceGxmBlendFactor mapBlendFactor(GLenum f) {
+    switch (f) {
+        case GL_ZERO:                return SCE_GXM_BLEND_FACTOR_ZERO;
+        case GL_ONE:                 return SCE_GXM_BLEND_FACTOR_ONE;
+        case GL_SRC_COLOR:           return SCE_GXM_BLEND_FACTOR_SRC_COLOR;
+        case GL_ONE_MINUS_SRC_COLOR: return SCE_GXM_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
+        case GL_SRC_ALPHA:           return SCE_GXM_BLEND_FACTOR_SRC_ALPHA;
+        case GL_ONE_MINUS_SRC_ALPHA: return SCE_GXM_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        case GL_DST_ALPHA:           return SCE_GXM_BLEND_FACTOR_DST_ALPHA;
+        case GL_ONE_MINUS_DST_ALPHA: return SCE_GXM_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
+        case GL_DST_COLOR:           return SCE_GXM_BLEND_FACTOR_DST_COLOR;
+        case GL_ONE_MINUS_DST_COLOR: return SCE_GXM_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
+        case GL_SRC_ALPHA_SATURATE:  return SCE_GXM_BLEND_FACTOR_SRC_ALPHA_SATURATE;
+        default:                     return SCE_GXM_BLEND_FACTOR_ONE;
+    }
+}
+
+static SceGxmBlendFunc mapBlendEq(GLenum eq) {
+    switch (eq) {
+        case GL_FUNC_ADD:              return SCE_GXM_BLEND_FUNC_ADD;
+        case GL_MIN:                   return SCE_GXM_BLEND_FUNC_MIN;
+        case GL_MAX:                   return SCE_GXM_BLEND_FUNC_MAX;
+        case GL_FUNC_SUBTRACT:         return SCE_GXM_BLEND_FUNC_SUBTRACT;
+        case GL_FUNC_REVERSE_SUBTRACT: return SCE_GXM_BLEND_FUNC_REVERSE_SUBTRACT;
+        default:                       return SCE_GXM_BLEND_FUNC_ADD;
+    }
+}
+
+static SceGxmPrimitiveType mapPrimitive(GLenum mode) {
+    switch (mode) {
+        case GL_POINTS:         return SCE_GXM_PRIMITIVE_POINTS;
+        case GL_LINES:          return SCE_GXM_PRIMITIVE_LINES;
+        case GL_TRIANGLE_STRIP: return SCE_GXM_PRIMITIVE_TRIANGLE_STRIP;
+        case GL_TRIANGLE_FAN:   return SCE_GXM_PRIMITIVE_TRIANGLE_FAN;
+        case GL_TRIANGLES:
+        default:                return SCE_GXM_PRIMITIVE_TRIANGLES;
+    }
+}
+
+static SceGxmAttributeFormat mapAttribFormat(GLenum type, GLboolean normalized) {
+    switch (type) {
+        case GL_FLOAT:          return SCE_GXM_ATTRIBUTE_FORMAT_F32;
+        case GL_HALF_FLOAT:     return SCE_GXM_ATTRIBUTE_FORMAT_F16;
+        case GL_UNSIGNED_BYTE:  return normalized ? SCE_GXM_ATTRIBUTE_FORMAT_U8N  : SCE_GXM_ATTRIBUTE_FORMAT_U8;
+        case GL_BYTE:           return normalized ? SCE_GXM_ATTRIBUTE_FORMAT_S8N  : SCE_GXM_ATTRIBUTE_FORMAT_S8;
+        case GL_UNSIGNED_SHORT: return normalized ? SCE_GXM_ATTRIBUTE_FORMAT_U16N : SCE_GXM_ATTRIBUTE_FORMAT_U16;
+        case GL_SHORT:          return normalized ? SCE_GXM_ATTRIBUTE_FORMAT_S16N : SCE_GXM_ATTRIBUTE_FORMAT_S16;
+        default:                return SCE_GXM_ATTRIBUTE_FORMAT_F32;
+    }
+}
+
+static uint32_t glTypeSize(GLenum type) {
+    switch (type) {
+        case GL_BYTE:
+        case GL_UNSIGNED_BYTE:  return 1u;
+        case GL_SHORT:
+        case GL_UNSIGNED_SHORT:
+        case GL_HALF_FLOAT:     return 2u;
+        case GL_INT:
+        case GL_UNSIGNED_INT:
+        case GL_FLOAT:
+        default:                return 4u;
+    }
+}
+
+void vrenStateReset(uint32_t fb_w, uint32_t fb_h) {
+    VrenState *st = &g_vren.st;
+    memset(st, 0, sizeof(*st));
+    st->last_error    = GL_NO_ERROR;
+    st->vp_x          = 0;
+    st->vp_y          = 0;
+    st->vp_w          = (GLsizei)fb_w;
+    st->vp_h          = (GLsizei)fb_h;
+    st->depth_near    = 0.0f;
+    st->depth_far     = 1.0f;
+    st->sc_x          = 0;
+    st->sc_y          = 0;
+    st->sc_w          = (GLsizei)fb_w;
+    st->sc_h          = (GLsizei)fb_h;
+    st->clear_depth   = 1.0f;
+    st->clear_stencil = 0;
+    st->depth_func     = GL_LESS;
+    st->depth_mask     = true;
+    st->stencil_test   = false;
+    st->stencil_func   = GL_ALWAYS;
+    st->stencil_ref    = 0;
+    st->stencil_mask   = 0xFFu;
+    st->stencil_wmask  = 0xFFu;
+    st->stencil_sfail  = GL_KEEP;
+    st->stencil_dpfail = GL_KEEP;
+    st->stencil_dppass = GL_KEEP;
+    st->cull_mode      = GL_BACK;
+    st->front_face    = GL_CCW;
+    st->polygon_mode  = GL_FILL;
+    st->line_width    = 1.0f;
+    st->point_size    = 1.0f;
+    st->color_mask    = SCE_GXM_COLOR_MASK_ALL;
+    st->blend_src_rgb = GL_ONE;
+    st->blend_dst_rgb = GL_ZERO;
+    st->blend_src_a   = GL_ONE;
+    st->blend_dst_a   = GL_ZERO;
+    st->blend_eq_rgb  = GL_FUNC_ADD;
+    st->blend_eq_a    = GL_FUNC_ADD;
+    st->unpack_align  = 4;
+    st->pack_align    = 4;
+    st->dirty_mask          = VREN_DIRTY_ALL;
+    st->blend_dirty         = true;
+    st->attrib_layout_dirty = true;
+    g_vren.cached_vp_valid  = false;
+    g_vren.cached_fp        = NULL;
+    vrenGxmInvalidateBindings();
+}
+
+void vrenGxmInvalidateBindings(void) {
+    g_vren.cur_vp           = NULL;
+    g_vren.cur_fp           = NULL;
+    g_vren.cur_v_ubuf_prog  = 0;
+    g_vren.cur_f_ubuf_prog  = 0;
+    g_vren.cur_poly_mode    = 0xFFFFFFFFu;
+    g_vren.cur_point_line_w = 0u;
+    memset(g_vren.cur_frag_tex, 0, sizeof(g_vren.cur_frag_tex));
+}
+
+SceGxmBlendInfo vrenStateBuildBlendInfo(void) {
+    VrenState *st = &g_vren.st;
+    if (!st->blend_dirty) return st->cached_blend;
+    SceGxmBlendInfo bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.colorMask = st->color_mask;
+    if (st->blend_enabled && (g_vren.in_splash || !g_vren.ov.force_opaque)) {
+        bi.colorFunc = mapBlendEq(st->blend_eq_rgb);
+        bi.alphaFunc = mapBlendEq(st->blend_eq_a);
+        bi.colorSrc  = mapBlendFactor(st->blend_src_rgb);
+        bi.colorDst  = mapBlendFactor(st->blend_dst_rgb);
+        bi.alphaSrc  = mapBlendFactor(st->blend_src_a);
+        bi.alphaDst  = mapBlendFactor(st->blend_dst_a);
+    } else {
+        bi.colorFunc = SCE_GXM_BLEND_FUNC_NONE;
+        bi.alphaFunc = SCE_GXM_BLEND_FUNC_NONE;
+        bi.colorSrc  = SCE_GXM_BLEND_FACTOR_ONE;
+        bi.colorDst  = SCE_GXM_BLEND_FACTOR_ZERO;
+        bi.alphaSrc  = SCE_GXM_BLEND_FACTOR_ONE;
+        bi.alphaDst  = SCE_GXM_BLEND_FACTOR_ZERO;
+    }
+    st->cached_blend = bi;
+    memcpy(&st->cached_blend_key, &bi, sizeof(st->cached_blend_key));
+    st->blend_dirty  = false;
+    return bi;
+}
+
+void vrenStateApplyToGxm(void) {
+    VrenState *st = &g_vren.st;
+    SceGxmContext *ctx = g_vren.gxm_ctx;
+    uint32_t dirty = st->dirty_mask;
+    if (!ctx || dirty == 0) return;
+
+    uint32_t rt_w = g_vren.fb_width;
+    uint32_t rt_h = g_vren.fb_height;
+    bool is_fbo   = false;
+    if (dirty & (VREN_DIRTY_VIEWPORT | VREN_DIRTY_SCISSOR | VREN_DIRTY_CULL)) {
+        vrenGxmGetActiveTargetSize(&rt_w, &rt_h, &is_fbo);
+    }
+
+    if (dirty & VREN_DIRTY_VIEWPORT) {
+        float x_scale = 0.5f * (float)st->vp_w;
+        float x_off   = (float)st->vp_x + x_scale;
+        float y_scale, y_off;
+        if (is_fbo) {
+            y_scale = 0.5f * (float)st->vp_h;
+            y_off   = (float)st->vp_y + y_scale;
+        } else {
+            y_scale = -0.5f * (float)st->vp_h;
+            y_off   = (float)((int)rt_h - st->vp_y) + y_scale;
+        }
+        float z_scale = 0.5f * (st->depth_far - st->depth_near);
+        float z_off   = 0.5f * (st->depth_far + st->depth_near);
+
+        sceGxmSetViewportEnable(ctx, SCE_GXM_VIEWPORT_ENABLED);
+        vrenGxmSetViewportVfp(ctx, x_off, x_scale, y_off, y_scale, z_off, z_scale);
+    }
+
+    if (dirty & VREN_DIRTY_SCISSOR) {
+        if (st->scissor_enabled) {
+            int x0 = st->sc_x;
+            int y0 = is_fbo ? st->sc_y : ((int)rt_h - (st->sc_y + st->sc_h));
+            int x1 = x0 + st->sc_w - 1;
+            int y1 = y0 + st->sc_h - 1;
+            if (x0 < 0) x0 = 0;
+            if (y0 < 0) y0 = 0;
+            if (x1 >= (int)rt_w) x1 = (int)rt_w - 1;
+            if (y1 >= (int)rt_h) y1 = (int)rt_h - 1;
+            if (x1 < x0 || y1 < y0) {
+                sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_ALL, 0, 0, rt_w - 1u, rt_h - 1u);
+            } else {
+                sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_OUTSIDE, (uint32_t)x0, (uint32_t)y0, (uint32_t)x1, (uint32_t)y1);
+            }
+        } else {
+            sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_NONE, 0, 0, rt_w - 1u, rt_h - 1u);
+        }
+    }
+
+    if (dirty & VREN_DIRTY_DEPTH) {
+        bool eff_depth = st->depth_test && (g_vren.in_splash || !g_vren.ov.depth_disable);
+        SceGxmDepthFunc df = eff_depth ? mapDepthFunc(st->depth_func) : SCE_GXM_DEPTH_FUNC_ALWAYS;
+        SceGxmDepthWriteMode dw = (eff_depth && st->depth_mask) ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED;
+        sceGxmSetFrontDepthFunc(ctx, df);
+        sceGxmSetBackDepthFunc(ctx, df);
+        sceGxmSetFrontDepthWriteEnable(ctx, dw);
+        sceGxmSetBackDepthWriteEnable(ctx, dw);
+    }
+
+    if (dirty & VREN_DIRTY_CULL) {
+        SceGxmCullMode cm = SCE_GXM_CULL_NONE;
+        if (st->cull_enabled && (g_vren.in_splash || g_vren.ov.cull_override != 1)) {
+            if (st->cull_mode == GL_FRONT_AND_BACK) {
+                cm = SCE_GXM_CULL_CW;
+            } else {
+                bool cull_back = (st->cull_mode == GL_BACK);
+                bool ccw_front = (st->front_face == GL_CCW);
+                bool want_cw   = (cull_back == ccw_front);
+                if (is_fbo) want_cw = !want_cw;
+                if (!g_vren.in_splash && g_vren.ov.cull_override == 2) want_cw = !want_cw;
+                cm = want_cw ? SCE_GXM_CULL_CW : SCE_GXM_CULL_CCW;
+            }
+        }
+        sceGxmSetCullMode(ctx, cm);
+    }
+
+    if (dirty & VREN_DIRTY_POLY) {
+        g_vren.cur_poly_mode    = 0xFFFFFFFFu;
+        g_vren.cur_point_line_w = 0u;
+        sceGxmSetFrontFragmentProgramEnable(ctx, SCE_GXM_FRAGMENT_PROGRAM_ENABLED);
+        sceGxmSetBackFragmentProgramEnable(ctx, SCE_GXM_FRAGMENT_PROGRAM_ENABLED);
+    }
+
+    if (dirty & VREN_DIRTY_BIAS) {
+        if (st->poly_offset_enabled) {
+            sceGxmSetFrontDepthBias(ctx, (int)st->poly_offset_factor, (int)st->poly_offset_units);
+            sceGxmSetBackDepthBias(ctx, (int)st->poly_offset_factor, (int)st->poly_offset_units);
+        } else {
+            sceGxmSetFrontDepthBias(ctx, 0, 0);
+            sceGxmSetBackDepthBias(ctx, 0, 0);
+        }
+    }
+
+    if (dirty & VREN_DIRTY_STENCIL) {
+        if (st->stencil_test) {
+            SceGxmStencilFunc sf = mapStencilFunc(st->stencil_func);
+            SceGxmStencilOp   op_sf = mapStencilOp(st->stencil_sfail);
+            SceGxmStencilOp   op_df = mapStencilOp(st->stencil_dpfail);
+            SceGxmStencilOp   op_dp = mapStencilOp(st->stencil_dppass);
+            uint8_t cmask = (uint8_t)(st->stencil_mask & 0xFFu);
+            uint8_t wmask = (uint8_t)(st->stencil_wmask & 0xFFu);
+            uint8_t sref  = (uint8_t)((st->stencil_ref < 0) ? 0 : (st->stencil_ref > 255 ? 255 : st->stencil_ref));
+            sceGxmSetFrontStencilFunc(ctx, sf, op_sf, op_df, op_dp, cmask, wmask);
+            sceGxmSetBackStencilFunc(ctx,  sf, op_sf, op_df, op_dp, cmask, wmask);
+            sceGxmSetFrontStencilRef(ctx, sref);
+            sceGxmSetBackStencilRef(ctx,  sref);
+        } else {
+            sceGxmSetFrontStencilFunc(ctx, SCE_GXM_STENCIL_FUNC_ALWAYS,
+                                      SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP,
+                                      0xFFu, 0x00u);
+            sceGxmSetBackStencilFunc(ctx,  SCE_GXM_STENCIL_FUNC_ALWAYS,
+                                      SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP,
+                                      0xFFu, 0x00u);
+            sceGxmSetFrontStencilRef(ctx, 0u);
+            sceGxmSetBackStencilRef(ctx,  0u);
+        }
+    }
+
+    st->dirty_mask = 0;
+}
+
+/* --- GL State API --- */
+
+void glEnable(GLenum cap) {
+    switch (cap) {
+        case GL_DEPTH_TEST:
+            if (!g_vren.st.depth_test) { g_vren.st.depth_test = true; g_vren.st.dirty_mask |= VREN_DIRTY_DEPTH; }
+            break;
+        case GL_STENCIL_TEST:
+            if (!g_vren.st.stencil_test) { g_vren.st.stencil_test = true; g_vren.st.dirty_mask |= VREN_DIRTY_STENCIL; }
+            break;
+        case GL_CULL_FACE:
+            if (!g_vren.st.cull_enabled) { g_vren.st.cull_enabled = true; g_vren.st.dirty_mask |= VREN_DIRTY_CULL; }
+            break;
+        case GL_BLEND:
+            if (!g_vren.st.blend_enabled) { g_vren.st.blend_enabled = true; g_vren.st.blend_dirty = true; }
+            break;
+        case GL_SCISSOR_TEST:
+            if (!g_vren.st.scissor_enabled) { g_vren.st.scissor_enabled = true; g_vren.st.dirty_mask |= VREN_DIRTY_SCISSOR; }
+            break;
+        case GL_POLYGON_OFFSET_FILL:
+            if (!g_vren.st.poly_offset_enabled) { g_vren.st.poly_offset_enabled = true; g_vren.st.dirty_mask |= VREN_DIRTY_BIAS; }
+            break;
+        default: break;
+    }
+}
+
+void glDisable(GLenum cap) {
+    switch (cap) {
+        case GL_DEPTH_TEST:
+            if (g_vren.st.depth_test) { g_vren.st.depth_test = false; g_vren.st.dirty_mask |= VREN_DIRTY_DEPTH; }
+            break;
+        case GL_STENCIL_TEST:
+            if (g_vren.st.stencil_test) { g_vren.st.stencil_test = false; g_vren.st.dirty_mask |= VREN_DIRTY_STENCIL; }
+            break;
+        case GL_CULL_FACE:
+            if (g_vren.st.cull_enabled) { g_vren.st.cull_enabled = false; g_vren.st.dirty_mask |= VREN_DIRTY_CULL; }
+            break;
+        case GL_BLEND:
+            if (g_vren.st.blend_enabled) { g_vren.st.blend_enabled = false; g_vren.st.blend_dirty = true; }
+            break;
+        case GL_SCISSOR_TEST:
+            if (g_vren.st.scissor_enabled) { g_vren.st.scissor_enabled = false; g_vren.st.dirty_mask |= VREN_DIRTY_SCISSOR; }
+            break;
+        case GL_POLYGON_OFFSET_FILL:
+            if (g_vren.st.poly_offset_enabled) { g_vren.st.poly_offset_enabled = false; g_vren.st.dirty_mask |= VREN_DIRTY_BIAS; }
+            break;
+        default: break;
+    }
+}
+
+GLboolean glIsEnabled(GLenum cap) {
+    switch (cap) {
+        case GL_DEPTH_TEST:          return g_vren.st.depth_test          ? GL_TRUE : GL_FALSE;
+        case GL_STENCIL_TEST:        return g_vren.st.stencil_test        ? GL_TRUE : GL_FALSE;
+        case GL_CULL_FACE:           return g_vren.st.cull_enabled        ? GL_TRUE : GL_FALSE;
+        case GL_BLEND:               return g_vren.st.blend_enabled       ? GL_TRUE : GL_FALSE;
+        case GL_SCISSOR_TEST:        return g_vren.st.scissor_enabled     ? GL_TRUE : GL_FALSE;
+        case GL_POLYGON_OFFSET_FILL: return g_vren.st.poly_offset_enabled ? GL_TRUE : GL_FALSE;
+        default:                     return GL_FALSE;
+    }
+}
+
+GLenum glGetError(void) {
+    GLenum e = g_vren.st.last_error;
+    g_vren.st.last_error = GL_NO_ERROR;
+    return e;
+}
+
+const GLubyte *glGetString(GLenum name) {
+    switch (name) {
+        case GL_VENDOR:   return (const GLubyte *)"VitaRender";
+        case GL_RENDERER: return (const GLubyte *)"VitaRender (PowerVR SGX543MP4+ / SceGxm)";
+        case GL_VERSION:  return (const GLubyte *)"OpenGL ES 2.0 VitaRender 0.1.0";
+        default:          return (const GLubyte *)"";
+    }
+}
+
+void glGetIntegerv(GLenum pname, GLint *params) {
+    if (!params) return;
+    switch (pname) {
+        case GL_MAX_TEXTURE_SIZE: *params = 4096; break;
+        case GL_VIEWPORT:
+            params[0] = g_vren.st.vp_x;
+            params[1] = g_vren.st.vp_y;
+            params[2] = g_vren.st.vp_w;
+            params[3] = g_vren.st.vp_h;
+            break;
+        default: *params = 0; break;
+    }
+}
+
+void glPixelStorei(GLenum pname, GLint param) {
+    if (param != 1 && param != 2 && param != 4 && param != 8) return;
+    if (pname == GL_UNPACK_ALIGNMENT)    g_vren.st.unpack_align = param;
+    else if (pname == GL_PACK_ALIGNMENT) g_vren.st.pack_align   = param;
+}
+
+void glViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
+    if (g_vren.st.vp_x == x && g_vren.st.vp_y == y &&
+        g_vren.st.vp_w == width && g_vren.st.vp_h == height) return;
+    g_vren.st.vp_x = x;
+    g_vren.st.vp_y = y;
+    g_vren.st.vp_w = width;
+    g_vren.st.vp_h = height;
+    g_vren.st.dirty_mask |= VREN_DIRTY_VIEWPORT;
+}
+
+void glScissor(GLint x, GLint y, GLsizei width, GLsizei height) {
+    if (g_vren.st.sc_x == x && g_vren.st.sc_y == y &&
+        g_vren.st.sc_w == width && g_vren.st.sc_h == height) return;
+    g_vren.st.sc_x = x;
+    g_vren.st.sc_y = y;
+    g_vren.st.sc_w = width;
+    g_vren.st.sc_h = height;
+    g_vren.st.dirty_mask |= VREN_DIRTY_SCISSOR;
+}
+
+void glDepthRangef(GLclampf zNear, GLclampf zFar) {
+    g_vren.st.depth_near = zNear;
+    g_vren.st.depth_far  = zFar;
+    g_vren.st.dirty_mask |= VREN_DIRTY_VIEWPORT;
+}
+
+void glDepthFunc(GLenum func) {
+    if (g_vren.st.depth_func == func) return;
+    g_vren.st.depth_func = func;
+    g_vren.st.dirty_mask |= VREN_DIRTY_DEPTH;
+}
+
+void glDepthMask(GLboolean flag) {
+    bool m = (flag != GL_FALSE);
+    if (g_vren.st.depth_mask == m) return;
+    g_vren.st.depth_mask = m;
+    g_vren.st.dirty_mask |= VREN_DIRTY_DEPTH;
+}
+
+void glStencilFunc(GLenum func, GLint ref, GLuint mask) {
+    if (g_vren.st.stencil_func == func && g_vren.st.stencil_ref == ref && g_vren.st.stencil_mask == mask) return;
+    g_vren.st.stencil_func = func;
+    g_vren.st.stencil_ref  = ref;
+    g_vren.st.stencil_mask = mask;
+    g_vren.st.dirty_mask  |= VREN_DIRTY_STENCIL;
+}
+
+void glStencilOp(GLenum sfail, GLenum dpfail, GLenum dppass) {
+    if (g_vren.st.stencil_sfail == sfail && g_vren.st.stencil_dpfail == dpfail && g_vren.st.stencil_dppass == dppass) return;
+    g_vren.st.stencil_sfail  = sfail;
+    g_vren.st.stencil_dpfail = dpfail;
+    g_vren.st.stencil_dppass = dppass;
+    g_vren.st.dirty_mask    |= VREN_DIRTY_STENCIL;
+}
+
+void glStencilMask(GLuint mask) {
+    if (g_vren.st.stencil_wmask == mask) return;
+    g_vren.st.stencil_wmask = mask;
+    g_vren.st.dirty_mask   |= VREN_DIRTY_STENCIL;
+}
+
+void glColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a) {
+    uint8_t m = 0;
+    if (r) m |= SCE_GXM_COLOR_MASK_R;
+    if (g) m |= SCE_GXM_COLOR_MASK_G;
+    if (b) m |= SCE_GXM_COLOR_MASK_B;
+    if (a) m |= SCE_GXM_COLOR_MASK_A;
+    if (g_vren.st.color_mask != m) {
+        g_vren.st.color_mask  = m;
+        g_vren.st.blend_dirty = true;
+    }
+}
+
+void glCullFace(GLenum mode) {
+    if (g_vren.st.cull_mode == mode) return;
+    g_vren.st.cull_mode = mode;
+    g_vren.st.dirty_mask |= VREN_DIRTY_CULL;
+}
+
+void glFrontFace(GLenum mode) {
+    if (g_vren.st.front_face == mode) return;
+    g_vren.st.front_face = mode;
+    g_vren.st.dirty_mask |= VREN_DIRTY_CULL;
+}
+
+void glPolygonMode(GLenum face, GLenum mode) {
+    (void)face;
+    if (g_vren.st.polygon_mode == mode) return;
+    g_vren.st.polygon_mode = mode;
+    g_vren.st.dirty_mask |= VREN_DIRTY_POLY;
+}
+
+void glPolygonOffset(GLfloat factor, GLfloat units) {
+    g_vren.st.poly_offset_factor = factor;
+    g_vren.st.poly_offset_units  = units;
+    g_vren.st.dirty_mask |= VREN_DIRTY_BIAS;
+}
+
+void glLineWidth(GLfloat width) {
+    if (width <= 0.0f) { g_vren.st.last_error = GL_INVALID_VALUE; return; }
+    if (g_vren.st.line_width == width) return;
+    g_vren.st.line_width = width;
+    g_vren.st.dirty_mask |= VREN_DIRTY_POLY;
+}
+
+void glPointSize(GLfloat size) {
+    if (size <= 0.0f) { g_vren.st.last_error = GL_INVALID_VALUE; return; }
+    if (g_vren.st.point_size == size) return;
+    g_vren.st.point_size = size;
+    g_vren.st.dirty_mask |= VREN_DIRTY_POLY;
+}
+
+void glBlendFunc(GLenum sfactor, GLenum dfactor) {
+    if (g_vren.st.blend_src_rgb == sfactor && g_vren.st.blend_dst_rgb == dfactor &&
+        g_vren.st.blend_src_a == sfactor && g_vren.st.blend_dst_a == dfactor) return;
+    g_vren.st.blend_src_rgb = g_vren.st.blend_src_a = sfactor;
+    g_vren.st.blend_dst_rgb = g_vren.st.blend_dst_a = dfactor;
+    g_vren.st.blend_dirty = true;
+}
+
+void glBlendFuncSeparate(GLenum srcRGB, GLenum dstRGB, GLenum srcAlpha, GLenum dstAlpha) {
+    if (g_vren.st.blend_src_rgb == srcRGB && g_vren.st.blend_dst_rgb == dstRGB &&
+        g_vren.st.blend_src_a == srcAlpha && g_vren.st.blend_dst_a == dstAlpha) return;
+    g_vren.st.blend_src_rgb = srcRGB;
+    g_vren.st.blend_dst_rgb = dstRGB;
+    g_vren.st.blend_src_a   = srcAlpha;
+    g_vren.st.blend_dst_a   = dstAlpha;
+    g_vren.st.blend_dirty   = true;
+}
+
+void glBlendEquation(GLenum mode) {
+    if (g_vren.st.blend_eq_rgb == mode && g_vren.st.blend_eq_a == mode) return;
+    g_vren.st.blend_eq_rgb = g_vren.st.blend_eq_a = mode;
+    g_vren.st.blend_dirty  = true;
+}
+
+void glBlendEquationSeparate(GLenum modeRGB, GLenum modeAlpha) {
+    if (g_vren.st.blend_eq_rgb == modeRGB && g_vren.st.blend_eq_a == modeAlpha) return;
+    g_vren.st.blend_eq_rgb = modeRGB;
+    g_vren.st.blend_eq_a   = modeAlpha;
+    g_vren.st.blend_dirty  = true;
+}
+
+void glClearColor(GLclampf r, GLclampf g, GLclampf b, GLclampf a) {
+    g_vren.st.clear_color[0] = r;
+    g_vren.st.clear_color[1] = g;
+    g_vren.st.clear_color[2] = b;
+    g_vren.st.clear_color[3] = a;
+}
+
+void glClearDepthf(GLclampf depth) {
+    g_vren.st.clear_depth = depth;
+}
+
+void glClearDepth(GLclampd depth) {
+    g_vren.st.clear_depth = (float)depth;
+}
+
+void glClearStencil(GLint s) {
+    g_vren.st.clear_stencil = s;
+}
+
+void glFinish(void) {
+    vrenGxmEndCurrentScene();
+    vrenFinish();
+}
+
+void glFlush(void) {
+    /* Immediate SceGxm context submits per scene */
+}
+
+/* --- Buffer Objects --- */
+
+void glGenBuffers(GLsizei n, GLuint *buffers) {
+    if (n <= 0 || !buffers) return;
+    for (GLsizei k = 0; k < n; ++k) {
+        buffers[k] = 0;
+        for (GLuint i = 1; i < VREN_MAX_BUFFERS; ++i) {
+            if (!g_vren.buffers[i].used) {
+                memset(&g_vren.buffers[i], 0, sizeof(VrenBufferObj));
+                g_vren.buffers[i].used = true;
+                buffers[k] = i;
+                break;
+            }
+        }
+    }
+}
+
+void glDeleteBuffers(GLsizei n, const GLuint *buffers) {
+    if (n <= 0 || !buffers) return;
+    for (GLsizei k = 0; k < n; ++k) {
+        GLuint id = buffers[k];
+        if (id == 0 || id >= VREN_MAX_BUFFERS || !g_vren.buffers[id].used) continue;
+        if (g_vren.buffers[id].data && !g_vren.buffers[id].external) {
+            vrenDeferredFree(g_vren.buffers[id].data);
+        }
+        if (g_vren.st.bound_vbo == id) g_vren.st.bound_vbo = 0;
+        if (g_vren.st.bound_ibo == id) g_vren.st.bound_ibo = 0;
+        memset(&g_vren.buffers[id], 0, sizeof(VrenBufferObj));
+        g_vren.cached_vp_valid = false;
+    }
+}
+
+void glBindBuffer(GLenum target, GLuint buffer) {
+    if (buffer >= VREN_MAX_BUFFERS) return;
+    if (target == GL_ARRAY_BUFFER)              g_vren.st.bound_vbo = buffer;
+    else if (target == GL_ELEMENT_ARRAY_BUFFER) g_vren.st.bound_ibo = buffer;
+}
+
+static VrenBufferObj *getBoundBuffer(GLenum target) {
+    GLuint id = (target == GL_ARRAY_BUFFER) ? g_vren.st.bound_vbo
+              : (target == GL_ELEMENT_ARRAY_BUFFER) ? g_vren.st.bound_ibo : 0;
+    if (id == 0 || id >= VREN_MAX_BUFFERS || !g_vren.buffers[id].used) return NULL;
+    return &g_vren.buffers[id];
+}
+
+void glBufferData(GLenum target, GLsizeiptr size, const GLvoid *data, GLenum usage) {
+    VrenBufferObj *b = getBoundBuffer(target);
+    if (!b || size < 0) return;
+
+    if (b->data && !b->external) {
+        vrenDeferredFree(b->data);
+    }
+    b->data     = NULL;
+    b->size     = 0;
+    b->external = false;
+    b->usage    = usage;
+    if (size == 0) return;
+
+    void *gpu_mem = vrenAlloc((uint32_t)size, VREN_MEM_RAM);
+    if (!gpu_mem) {
+        g_vren.st.last_error = GL_OUT_OF_MEMORY;
+        return;
+    }
+    if (data) {
+        memcpy(gpu_mem, data, (size_t)size);
+    }
+    b->data = gpu_mem;
+    b->size = (uint32_t)size;
+    g_vren.cached_vp_valid = false;
+}
+
+void vrenBufferDataExternal(uint32_t target, void *gpu_ptr, uint32_t size) {
+    VrenBufferObj *b = getBoundBuffer((GLenum)target);
+    if (!b) return;
+    if (b->data && !b->external) {
+        vrenDeferredFree(b->data);
+    }
+    b->data     = gpu_ptr;
+    b->size     = size;
+    b->external = true;
+}
+
+void glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const GLvoid *data) {
+    VrenBufferObj *b = getBoundBuffer(target);
+    if (!b || !b->data || !data || offset < 0 || size <= 0) return;
+    if ((uint32_t)(offset + size) > b->size) return;
+    memcpy((uint8_t *)b->data + offset, data, (size_t)size);
+}
+
+/* --- Uniforms (written directly into per-program CPU shadow uniform buffers) --- */
+
+static inline VrenProgramObj *getActiveProgAndSlot(GLint loc, VrenUniformSlot **out_u) {
+    GLuint pid = g_vren.st.active_program;
+    if (pid == 0 || pid >= VREN_MAX_PROGRAMS || !g_vren.programs[pid].linked) return NULL;
+    VrenProgramObj *p = &g_vren.programs[pid];
+    if (loc < 0 || (uint32_t)loc >= p->uniform_count) return NULL;
+    *out_u = &p->uniforms[loc];
+    return p;
+}
+
+static inline void writeShadowUniform(VrenProgramObj *p, VrenUniformSlot *u,
+                                      uint32_t comp_offset, uint32_t float_count, const float *src)
+{
+    uint8_t *shadow = u->is_vertex ? p->v_ubuf_shadow : p->f_ubuf_shadow;
+    if (!shadow) return;
+    if (u->direct_f32) {
+        uint8_t *dst = shadow + u->byte_offset + comp_offset * 4u;
+        if (float_count == 4u) {
+            vst1q_u32((uint32_t *)dst, vld1q_u32((const uint32_t *)src));
+        } else if (float_count == 16u) {
+            uint32x4_t q0 = vld1q_u32((const uint32_t *)src + 0);
+            uint32x4_t q1 = vld1q_u32((const uint32_t *)src + 4);
+            uint32x4_t q2 = vld1q_u32((const uint32_t *)src + 8);
+            uint32x4_t q3 = vld1q_u32((const uint32_t *)src + 12);
+            vst1q_u32((uint32_t *)dst +  0, q0);
+            vst1q_u32((uint32_t *)dst +  4, q1);
+            vst1q_u32((uint32_t *)dst +  8, q2);
+            vst1q_u32((uint32_t *)dst + 12, q3);
+        } else if (float_count == 1u) {
+            *(float *)dst = *src;
+        } else {
+            memcpy(dst, src, float_count * 4u);
+        }
+    } else {
+        sceGxmSetUniformDataF(shadow, u->param, comp_offset, float_count, src);
+    }
+    if (u->is_vertex) p->v_ubuf_dirty = true;
+    else              p->f_ubuf_dirty = true;
+}
+
+void glUniform1i(GLint location, GLint v0) {
+    VrenUniformSlot *u = NULL;
+    VrenProgramObj *p = getActiveProgAndSlot(location, &u);
+    if (!p) return;
+    if (u->is_sampler) {
+        u->sampler_unit = (v0 >= 0 && v0 < VREN_MAX_TEX_UNITS) ? v0 : 0;
+    } else if (u->total_floats >= 1u) {
+        float fv = (float)v0;
+        writeShadowUniform(p, u, 0u, 1u, &fv);
+    }
+}
+
+void glUniform1f(GLint location, GLfloat v0) {
+    VrenUniformSlot *u = NULL;
+    VrenProgramObj *p = getActiveProgAndSlot(location, &u);
+    if (!p || u->is_sampler || u->total_floats < 1u) return;
+    writeShadowUniform(p, u, 0u, 1u, &v0);
+}
+
+void glUniform2f(GLint location, GLfloat v0, GLfloat v1) {
+    VrenUniformSlot *u = NULL;
+    VrenProgramObj *p = getActiveProgAndSlot(location, &u);
+    if (!p || u->is_sampler || u->total_floats < 2u) return;
+    float tmp[2] = { v0, v1 };
+    writeShadowUniform(p, u, 0u, 2u, tmp);
+}
+
+void glUniform3f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2) {
+    VrenUniformSlot *u = NULL;
+    VrenProgramObj *p = getActiveProgAndSlot(location, &u);
+    if (!p || u->is_sampler || u->total_floats < 3u) return;
+    float tmp[3] = { v0, v1, v2 };
+    writeShadowUniform(p, u, 0u, 3u, tmp);
+}
+
+void glUniform4f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2, GLfloat v3) {
+    VrenUniformSlot *u = NULL;
+    VrenProgramObj *p = getActiveProgAndSlot(location, &u);
+    if (!p || u->is_sampler || u->total_floats < 4u) return;
+    float tmp[4] = { v0, v1, v2, v3 };
+    writeShadowUniform(p, u, 0u, 4u, tmp);
+}
+
+void glUniform2fv(GLint location, GLsizei count, const GLfloat *value) {
+    VrenUniformSlot *u = NULL;
+    VrenProgramObj *p = getActiveProgAndSlot(location, &u);
+    if (!p || u->is_sampler || !value || count <= 0) return;
+    uint32_t n = (uint32_t)count * 2u;
+    if (n > u->total_floats) n = u->total_floats;
+    writeShadowUniform(p, u, 0u, n, value);
+}
+
+void glUniform3fv(GLint location, GLsizei count, const GLfloat *value) {
+    VrenUniformSlot *u = NULL;
+    VrenProgramObj *p = getActiveProgAndSlot(location, &u);
+    if (!p || u->is_sampler || !value || count <= 0) return;
+    uint32_t n = (uint32_t)count * 3u;
+    if (n > u->total_floats) n = u->total_floats;
+    writeShadowUniform(p, u, 0u, n, value);
+}
+
+void glUniform4fv(GLint location, GLsizei count, const GLfloat *value) {
+    VrenUniformSlot *u = NULL;
+    VrenProgramObj *p = getActiveProgAndSlot(location, &u);
+    if (!p || u->is_sampler || !value || count <= 0) return;
+    uint32_t n = (uint32_t)count * 4u;
+    if (n > u->total_floats) n = u->total_floats;
+    writeShadowUniform(p, u, 0u, n, value);
+}
+
+void glUniformMatrix4fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat *value) {
+    VrenUniformSlot *u = NULL;
+    VrenProgramObj *p = getActiveProgAndSlot(location, &u);
+    if (!p || u->is_sampler || !value || count <= 0) return;
+    uint32_t max_mats = u->total_floats / 16u;
+    uint32_t mats = (uint32_t)count;
+    if (mats > max_mats) mats = max_mats;
+    if (!transpose) {
+        writeShadowUniform(p, u, 0u, mats * 16u, value);
+        return;
+    }
+    for (uint32_t m = 0; m < mats; ++m) {
+        const float *src = value + m * 16u;
+        float tmp[16];
+        for (int r = 0; r < 4; ++r) {
+            for (int c = 0; c < 4; ++c) {
+                tmp[r * 4 + c] = src[c * 4 + r];
+            }
+        }
+        writeShadowUniform(p, u, m * 16u, 16u, tmp);
+    }
+}
+
+/* --- Vertex Attributes --- */
+
+void glEnableVertexAttribArray(GLuint index) {
+    if (index < VREN_MAX_ATTRIBS && !g_vren.st.attribs[index].enabled) {
+        g_vren.st.attribs[index].enabled = true;
+        if (g_vren.st.attribs[index].vbo_id == 0) g_vren.st.client_attr_mask |= (uint16_t)(1u << index);
+        g_vren.st.attrib_layout_dirty    = true;
+    }
+}
+
+void glDisableVertexAttribArray(GLuint index) {
+    if (index < VREN_MAX_ATTRIBS && g_vren.st.attribs[index].enabled) {
+        g_vren.st.attribs[index].enabled = false;
+        g_vren.st.client_attr_mask &= (uint16_t)~(1u << index);
+        g_vren.st.attrib_layout_dirty    = true;
+    }
+}
+
+void glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean normalized,
+                           GLsizei stride, const GLvoid *pointer) {
+    if (index >= VREN_MAX_ATTRIBS) return;
+    VrenAttribState *a = &g_vren.st.attribs[index];
+    GLuint vbo = g_vren.st.bound_vbo;
+    if (a->size == size && a->type == type && a->normalized == normalized &&
+        a->stride == stride && a->pointer == pointer && a->vbo_id == vbo) {
+        return;
+    }
+    if (a->size != size || a->type != type || a->normalized != normalized || a->stride != stride) {
+        a->size       = size;
+        a->type       = type;
+        a->normalized = normalized;
+        a->stride     = stride;
+        a->eff_stride = (stride > 0) ? (uint32_t)stride : ((uint32_t)size * glTypeSize(type));
+        a->gxm_fmt    = (uint8_t)mapAttribFormat(type, normalized);
+    }
+    a->pointer = pointer;
+    a->vbo_id  = vbo;
+    if (a->enabled) {
+        if (vbo == 0) g_vren.st.client_attr_mask |= (uint16_t)(1u << index);
+        else          g_vren.st.client_attr_mask &= (uint16_t)~(1u << index);
+    }
+    g_vren.st.attrib_layout_dirty = true;
+}
+
+/* --- Program Variant Patching & Draw Execution --- */
+
+/* Fast word-wise 64-bit hash for SceGxmVertexAttribute / SceGxmVertexStream layouts */
+static inline uint64_t hashLayout64(const SceGxmVertexAttribute *attrs, uint32_t attr_count,
+                                    const SceGxmVertexStream *streams, uint32_t stream_count)
+{
+    uint64_t h = ((uint64_t)attr_count << 32) | (uint64_t)stream_count;
+    const uint32_t *ap = (const uint32_t *)attrs;
+    uint32_t awords = (attr_count * (uint32_t)sizeof(SceGxmVertexAttribute)) >> 2;
+    for (uint32_t i = 0; i < awords; ++i) {
+        h ^= ap[i];
+        h *= 0x9E3779B97F4A7C15ULL;
+    }
+    const uint32_t *sp = (const uint32_t *)streams;
+    uint32_t swords = (stream_count * (uint32_t)sizeof(SceGxmVertexStream)) >> 2;
+    for (uint32_t i = 0; i < swords; ++i) {
+        h ^= sp[i];
+        h *= 0xBF58476D1CE4E5B9ULL;
+    }
+    return h;
+}
+
+static SceGxmVertexProgram *resolvePatchedVP(VrenProgramObj *prog,
+                                             const SceGxmVertexAttribute *attrs, uint32_t attr_count,
+                                             const SceGxmVertexStream *streams, uint32_t stream_count)
+{
+    uint64_t h = hashLayout64(attrs, attr_count, streams, stream_count);
+
+    /* O(1) MRU check */
+    int last = prog->last_vp_idx;
+    if (prog->vp_cache[last].valid && prog->vp_cache[last].layout_hash == h) {
+        return prog->vp_cache[last].program;
+    }
+    for (int i = 0; i < VREN_MAX_VP_CACHE; ++i) {
+        if (prog->vp_cache[i].valid && prog->vp_cache[i].layout_hash == h) {
+            prog->last_vp_idx = i;
+            return prog->vp_cache[i].program;
+        }
+    }
+
+    SceGxmVertexProgram *vp = NULL;
+    VrenShaderObj *vs = &g_vren.shaders[prog->vs_id];
+    g_vren.frame_vp_misses++;
+    int r = sceGxmShaderPatcherCreateVertexProgram(g_vren.patcher, vs->patcher_id,
+                                                   attrs, attr_count,
+                                                   streams, stream_count,
+                                                   &vp);
+    if (r != 0 || !vp) {
+        vrenLog("draw: CreateVertexProgram failed: 0x%08X", r);
+        return NULL;
+    }
+
+    int slot = 0;
+    for (int i = 0; i < VREN_MAX_VP_CACHE; ++i) {
+        if (!prog->vp_cache[i].valid) { slot = i; break; }
+    }
+    if (prog->vp_cache[slot].valid && prog->vp_cache[slot].program) {
+        sceGxmShaderPatcherReleaseVertexProgram(g_vren.patcher, prog->vp_cache[slot].program);
+    }
+    prog->vp_cache[slot].valid       = true;
+    prog->vp_cache[slot].layout_hash = h;
+    prog->vp_cache[slot].program     = vp;
+    prog->last_vp_idx                = slot;
+    return vp;
+}
+
+static inline SceGxmMultisampleMode activeTargetMsaa(void) {
+    GLuint fid = g_vren.scene_fbo;
+    if (fid != 0 && fid < VREN_MAX_FBOS && g_vren.fbos[fid].rt_valid) {
+        return g_vren.fbos[fid].msaa_mode;
+    }
+    if (g_vren.cfg.msaa == VREN_MSAA_4X)      return SCE_GXM_MULTISAMPLE_4X;
+    else if (g_vren.cfg.msaa == VREN_MSAA_2X) return SCE_GXM_MULTISAMPLE_2X;
+    return SCE_GXM_MULTISAMPLE_NONE;
+}
+
+static SceGxmFragmentProgram *resolvePatchedFP(VrenProgramObj *prog, const SceGxmBlendInfo *blend,
+                                               SceGxmMultisampleMode msaa) {
+    uint32_t bkey = 0;
+    memcpy(&bkey, blend, sizeof(bkey));
+    const SceGxmProgram *vgxp = (const SceGxmProgram *)g_vren.shaders[prog->vs_id].gxp_data;
+
+    /* O(1) MRU check */
+    int last = prog->last_fp_idx;
+    if (prog->fp_cache[last].valid &&
+        prog->fp_cache[last].blend_key == bkey &&
+        prog->fp_cache[last].msaa_mode == (uint8_t)msaa &&
+        prog->fp_cache[last].vp_gxp == vgxp) {
+        return prog->fp_cache[last].program;
+    }
+    for (int i = 0; i < VREN_MAX_FP_CACHE; ++i) {
+        if (prog->fp_cache[i].valid &&
+            prog->fp_cache[i].blend_key == bkey &&
+            prog->fp_cache[i].msaa_mode == (uint8_t)msaa &&
+            prog->fp_cache[i].vp_gxp == vgxp) {
+            prog->last_fp_idx = i;
+            return prog->fp_cache[i].program;
+        }
+    }
+
+    SceGxmFragmentProgram *fp = NULL;
+    VrenShaderObj *fs = &g_vren.shaders[prog->fs_id];
+    g_vren.frame_fp_misses++;
+    int r = sceGxmShaderPatcherCreateFragmentProgram(g_vren.patcher, fs->patcher_id,
+                                                     SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
+                                                     msaa, blend, vgxp, &fp);
+    if (r != 0 || !fp) {
+        vrenLog("draw: CreateFragmentProgram failed: 0x%08X", r);
+        return NULL;
+    }
+
+    int slot = 0;
+    for (int i = 0; i < VREN_MAX_FP_CACHE; ++i) {
+        if (!prog->fp_cache[i].valid) { slot = i; break; }
+    }
+    if (prog->fp_cache[slot].valid && prog->fp_cache[slot].program) {
+        sceGxmShaderPatcherReleaseFragmentProgram(g_vren.patcher, prog->fp_cache[slot].program);
+    }
+    prog->fp_cache[slot].valid     = true;
+    prog->fp_cache[slot].blend_key = bkey;
+    prog->fp_cache[slot].msaa_mode = (uint8_t)msaa;
+    prog->fp_cache[slot].vp_gxp    = vgxp;
+    prog->fp_cache[slot].program   = fp;
+    prog->last_fp_idx              = slot;
+    return fp;
+}
+
+/* Fast NEON-accelerated copy from cached CPU shadow UBO into uncached GXM ring buffer */
+static inline void fastCopyUbuf(void *dst_p, const void *src_p, uint32_t bytes) {
+    uint8_t       *dst = (uint8_t *)dst_p;
+    const uint8_t *src = (const uint8_t *)src_p;
+    while (bytes >= 64u) {
+        uint32x4_t q0 = vld1q_u32((const uint32_t *)(src +  0));
+        uint32x4_t q1 = vld1q_u32((const uint32_t *)(src + 16));
+        uint32x4_t q2 = vld1q_u32((const uint32_t *)(src + 32));
+        uint32x4_t q3 = vld1q_u32((const uint32_t *)(src + 48));
+        vst1q_u32((uint32_t *)(dst +  0), q0);
+        vst1q_u32((uint32_t *)(dst + 16), q1);
+        vst1q_u32((uint32_t *)(dst + 32), q2);
+        vst1q_u32((uint32_t *)(dst + 48), q3);
+        src += 64; dst += 64; bytes -= 64u;
+    }
+    while (bytes >= 16u) {
+        vst1q_u32((uint32_t *)dst, vld1q_u32((const uint32_t *)src));
+        src += 16; dst += 16; bytes -= 16u;
+    }
+    if (bytes > 0) memcpy(dst, src, bytes);
+}
+
+static inline void bindProgramUniformsAndSamplers(GLuint pid, VrenProgramObj *prog,
+                                                  bool vp_changed, bool fp_changed)
+{
+    SceGxmContext *ctx = g_vren.gxm_ctx;
+
+    if (prog->v_ubuf_size > 0 && (vp_changed || prog->v_ubuf_dirty || g_vren.cur_v_ubuf_prog != pid)) {
+        void *v_ubuf = NULL;
+        if (sceGxmReserveVertexDefaultUniformBuffer(ctx, &v_ubuf) == 0 && v_ubuf) {
+            fastCopyUbuf(v_ubuf, prog->v_ubuf_shadow, prog->v_ubuf_size);
+            g_vren.frame_ubuf_bytes += prog->v_ubuf_size;
+        }
+        prog->v_ubuf_dirty     = false;
+        g_vren.cur_v_ubuf_prog = pid;
+    }
+
+    if (prog->f_ubuf_size > 0 && (fp_changed || prog->f_ubuf_dirty || g_vren.cur_f_ubuf_prog != pid)) {
+        void *f_ubuf = NULL;
+        if (sceGxmReserveFragmentDefaultUniformBuffer(ctx, &f_ubuf) == 0 && f_ubuf) {
+            fastCopyUbuf(f_ubuf, prog->f_ubuf_shadow, prog->f_ubuf_size);
+            g_vren.frame_ubuf_bytes += prog->f_ubuf_size;
+        }
+        prog->f_ubuf_dirty     = false;
+        g_vren.cur_f_ubuf_prog = pid;
+    }
+
+    for (uint32_t i = 0; i < prog->sampler_count; ++i) {
+        VrenUniformSlot *u = &prog->uniforms[prog->sampler_slots[i]];
+        uint32_t unit = (u->sampler_unit >= 0 && u->sampler_unit < VREN_MAX_TEX_UNITS)
+                        ? (uint32_t)u->sampler_unit : 0u;
+        GLuint tid = g_vren.st.bound_tex[unit];
+        const SceGxmTexture *gxm_tex = &g_vren.fallback_tex;
+        if (tid != 0 && tid < VREN_MAX_TEXTURES && g_vren.textures[tid].valid) {
+            gxm_tex = &g_vren.textures[tid].gxm_tex;
+        }
+        if (u->is_vertex) {
+            sceGxmSetVertexTexture(ctx, u->res_index, gxm_tex);
+        } else if (u->res_index < VREN_MAX_TEX_UNITS) {
+            if (g_vren.cur_frag_tex[u->res_index] != gxm_tex) {
+                sceGxmSetFragmentTexture(ctx, u->res_index, gxm_tex);
+                g_vren.cur_frag_tex[u->res_index] = gxm_tex;
+            }
+        } else {
+            sceGxmSetFragmentTexture(ctx, u->res_index, gxm_tex);
+        }
+    }
+}
+
+static void submitDraw(GLenum mode, SceGxmIndexFormat idx_fmt, const void *idx_gpu,
+                       uint32_t idx_count, uint32_t client_first, uint32_t client_count)
+{
+    GLuint pid = g_vren.st.active_program;
+    if (pid == 0 || pid >= VREN_MAX_PROGRAMS || !g_vren.programs[pid].linked) return;
+    if (idx_count == 0 || !idx_gpu) return;
+
+    vrenGxmEnsureScene();
+    if (g_vren.st.dirty_mask) {
+        vrenStateApplyToGxm();
+    }
+
+    SceGxmMultisampleMode cur_msaa = activeTargetMsaa();
+    VrenProgramObj *prog = &g_vren.programs[pid];
+
+    SceGxmIndexSource idx_src = (idx_fmt == SCE_GXM_INDEX_FORMAT_U32)
+                                ? SCE_GXM_INDEX_SOURCE_INDEX_32BIT
+                                : SCE_GXM_INDEX_SOURCE_INDEX_16BIT;
+
+    const void *stream_ptrs[SCE_GXM_MAX_VERTEX_STREAMS];
+    uint32_t    stream_count = 0;
+    SceGxmVertexProgram *vp  = NULL;
+
+    /* VBO fast path: skip attribute reflection, layout hashing, and VP cache lookup when layout is unchanged */
+    if (!g_vren.st.attrib_layout_dirty && g_vren.cached_vp_valid &&
+        g_vren.cached_vp_prog == pid && g_vren.cached_vp_idx_src == (uint8_t)idx_src) {
+        stream_count = g_vren.cached_stream_count;
+        bool ok = true;
+        for (uint32_t s = 0; s < stream_count; ++s) {
+            void *bdata = g_vren.buffers[g_vren.cached_stream_vbo[s]].data;
+            if (!bdata) { ok = false; break; }
+            stream_ptrs[s] = (const uint8_t *)bdata + g_vren.cached_stream_base_off[s]
+                           + (size_t)client_first * g_vren.cached_stream_stride[s];
+        }
+        if (ok) {
+            vp = g_vren.cached_vp;
+        }
+    }
+
+    if (!vp) {
+        SceGxmVertexAttribute attrs[SCE_GXM_MAX_VERTEX_ATTRIBUTES];
+        SceGxmVertexStream    streams[SCE_GXM_MAX_VERTEX_STREAMS];
+        uint32_t              stream_vbo[SCE_GXM_MAX_VERTEX_STREAMS];
+        uintptr_t             stream_base_off[SCE_GXM_MAX_VERTEX_STREAMS];
+        uintptr_t             stream_cpu_base[SCE_GXM_MAX_VERTEX_STREAMS];
+        uint32_t              attr_count = 0;
+        bool                  vbo_only   = true;
+        stream_count = 0;
+
+        for (uint32_t i = 0; i < prog->reflected_attr_count && attr_count < SCE_GXM_MAX_VERTEX_ATTRIBUTES; ++i) {
+            uint32_t loc = prog->reflected_attrs[i].loc;
+            if (!g_vren.st.attribs[loc].enabled) continue;
+
+            VrenAttribState *as = &g_vren.st.attribs[loc];
+            uint32_t stride = as->eff_stride;
+
+            if (as->vbo_id != 0 && as->vbo_id < VREN_MAX_BUFFERS && g_vren.buffers[as->vbo_id].data) {
+                uintptr_t raw_off = (uintptr_t)as->pointer;
+                int found_stream = -1;
+                if (raw_off < 256u) {
+                    for (uint32_t s = 0; s < stream_count; ++s) {
+                        if (stream_vbo[s] == as->vbo_id && streams[s].stride == stride) {
+                            found_stream = (int)s;
+                            break;
+                        }
+                    }
+                }
+                if (found_stream >= 0) {
+                    attrs[attr_count].streamIndex = (uint16_t)found_stream;
+                    attrs[attr_count].offset      = (uint16_t)raw_off;
+                } else {
+                    uint32_t sidx = stream_count++;
+                    streams[sidx].stride      = (uint16_t)stride;
+                    streams[sidx].indexSource = (uint16_t)idx_src;
+                    if (raw_off < 256u) {
+                        stream_base_off[sidx]    = 0;
+                        stream_ptrs[sidx]        = (const uint8_t *)g_vren.buffers[as->vbo_id].data + (size_t)client_first * stride;
+                        attrs[attr_count].offset = (uint16_t)raw_off;
+                    } else {
+                        stream_base_off[sidx]    = raw_off;
+                        stream_ptrs[sidx]        = (const uint8_t *)g_vren.buffers[as->vbo_id].data + raw_off + (size_t)client_first * stride;
+                        attrs[attr_count].offset = 0;
+                    }
+                    stream_vbo[sidx]      = as->vbo_id;
+                    stream_cpu_base[sidx] = 0;
+                    attrs[attr_count].streamIndex = (uint16_t)sidx;
+                }
+            } else {
+                /* Client-side array: coalesce interleaved attributes sharing one struct into a single scratch copy */
+                vbo_only = false;
+                if (!as->pointer) return;
+                uintptr_t ptr_val = (uintptr_t)as->pointer;
+                int found_stream = -1;
+                for (uint32_t s = 0; s < stream_count; ++s) {
+                    if (stream_vbo[s] == 0 && streams[s].stride == stride &&
+                        ptr_val >= stream_cpu_base[s] && (ptr_val - stream_cpu_base[s]) < stride) {
+                        found_stream = (int)s;
+                        break;
+                    }
+                }
+                if (found_stream >= 0) {
+                    attrs[attr_count].streamIndex = (uint16_t)found_stream;
+                    attrs[attr_count].offset      = (uint16_t)(ptr_val - stream_cpu_base[found_stream]);
+                } else {
+                    uint32_t bytes = client_count * stride;
+                    void *staged = vrenAllocScratch(bytes, 16u);
+                    if (!staged) return;
+                    fastCopyUbuf(staged, (const uint8_t *)as->pointer + (size_t)client_first * stride, bytes);
+
+                    uint32_t sidx = stream_count++;
+                    streams[sidx].stride      = (uint16_t)stride;
+                    streams[sidx].indexSource = (uint16_t)idx_src;
+                    stream_base_off[sidx]     = 0;
+                    stream_ptrs[sidx]         = staged;
+                    stream_vbo[sidx]          = 0;
+                    stream_cpu_base[sidx]     = ptr_val;
+                    attrs[attr_count].streamIndex = (uint16_t)sidx;
+                    attrs[attr_count].offset      = 0;
+                }
+            }
+
+            attrs[attr_count].format         = as->gxm_fmt;
+            attrs[attr_count].componentCount = (uint8_t)as->size;
+            attrs[attr_count].regIndex       = prog->reflected_attrs[i].reg_index;
+            attr_count++;
+        }
+
+        vp = resolvePatchedVP(prog, attrs, attr_count, streams, stream_count);
+        if (!vp) return;
+
+        if (vbo_only && stream_count > 0) {
+            g_vren.cached_vp_valid     = true;
+            g_vren.cached_vp_prog      = pid;
+            g_vren.cached_vp_idx_src   = (uint8_t)idx_src;
+            g_vren.cached_vp           = vp;
+            g_vren.cached_stream_count = stream_count;
+            for (uint32_t s = 0; s < stream_count; ++s) {
+                g_vren.cached_stream_vbo[s]      = stream_vbo[s];
+                g_vren.cached_stream_stride[s]   = streams[s].stride;
+                g_vren.cached_stream_base_off[s] = stream_base_off[s];
+            }
+            g_vren.st.attrib_layout_dirty = false;
+        } else {
+            g_vren.cached_vp_valid = false;
+        }
+    }
+
+    SceGxmFragmentProgram *fp = NULL;
+    if (!g_vren.st.blend_dirty && g_vren.cached_fp &&
+        g_vren.cached_fp_prog == pid && g_vren.cached_fp_msaa == (uint8_t)cur_msaa) {
+        fp = g_vren.cached_fp;
+    } else {
+        SceGxmBlendInfo blend = vrenStateBuildBlendInfo();
+        fp = resolvePatchedFP(prog, &blend, cur_msaa);
+        if (!fp) return;
+        g_vren.cached_fp      = fp;
+        g_vren.cached_fp_prog = pid;
+        g_vren.cached_fp_msaa = (uint8_t)cur_msaa;
+    }
+
+    SceGxmContext *ctx = g_vren.gxm_ctx;
+    bool vp_changed = (vp != g_vren.cur_vp);
+    bool fp_changed = (fp != g_vren.cur_fp);
+    if (vp_changed) {
+        sceGxmSetVertexProgram(ctx, vp);
+        g_vren.cur_vp = vp;
+    }
+    if (fp_changed) {
+        sceGxmSetFragmentProgram(ctx, fp);
+        g_vren.cur_fp = fp;
+    }
+    bindProgramUniformsAndSamplers(pid, prog, vp_changed, fp_changed);
+
+    for (uint32_t s = 0; s < stream_count; ++s) {
+        sceGxmSetVertexStream(ctx, s, stream_ptrs[s]);
+    }
+
+    if (mode == GL_LINES) {
+        idx_count &= ~1u;
+        if (idx_count == 0u) return;
+    }
+
+    /* GXM requires matching polygon mode for lines/points (TRIANGLE_FILL fails with INVALID_POLYGON_MODE) */
+    SceGxmPolygonMode want_pm;
+    unsigned int want_w = 0u;
+    if (mode == GL_LINES) {
+        want_pm = SCE_GXM_POLYGON_MODE_LINE;
+        int iw = (int)(g_vren.st.line_width + 0.5f);
+        want_w = (unsigned int)(iw < 1 ? 1 : (iw > 16 ? 16 : iw));
+    } else if (mode == GL_POINTS) {
+        want_pm = SCE_GXM_POLYGON_MODE_POINT;
+        int iw = (int)(g_vren.st.point_size + 0.5f);
+        want_w = (unsigned int)(iw < 1 ? 1 : (iw > 16 ? 16 : iw));
+    } else {
+        want_pm = SCE_GXM_POLYGON_MODE_TRIANGLE_FILL;
+        if (!g_vren.in_splash && g_vren.ov.wireframe)      want_pm = SCE_GXM_POLYGON_MODE_TRIANGLE_LINE;
+        else if (g_vren.st.polygon_mode == GL_LINE)        want_pm = SCE_GXM_POLYGON_MODE_TRIANGLE_LINE;
+        else if (g_vren.st.polygon_mode == GL_POINT)       want_pm = SCE_GXM_POLYGON_MODE_TRIANGLE_POINT;
+        if (want_pm != SCE_GXM_POLYGON_MODE_TRIANGLE_FILL) {
+            float w = (want_pm == SCE_GXM_POLYGON_MODE_TRIANGLE_POINT) ? g_vren.st.point_size : g_vren.st.line_width;
+            int iw = (int)(w + 0.5f);
+            want_w = (unsigned int)(iw < 1 ? 1 : (iw > 16 ? 16 : iw));
+        }
+    }
+    if (g_vren.cur_poly_mode != (uint32_t)want_pm) {
+        sceGxmSetFrontPolygonMode(ctx, want_pm);
+        sceGxmSetBackPolygonMode(ctx, want_pm);
+        g_vren.cur_poly_mode = (uint32_t)want_pm;
+    }
+    if (want_w != 0u && g_vren.cur_point_line_w != want_w) {
+        sceGxmSetFrontPointLineWidth(ctx, want_w);
+        sceGxmSetBackPointLineWidth(ctx, want_w);
+        g_vren.cur_point_line_w = want_w;
+    }
+
+    if (g_vren.cached_vp_valid) g_vren.frame_vbo_draws++;
+    else                        g_vren.frame_client_draws++;
+    if (!g_vren.ov.null_gpu || g_vren.in_splash) {
+        sceGxmDraw(ctx, mapPrimitive(mode), idx_fmt, idx_gpu, idx_count);
+    }
+    g_vren.drew_in_scene = true;
+    if (g_vren.st.stencil_test && g_vren.scene_fbo != 0 && g_vren.scene_fbo < VREN_MAX_FBOS) {
+        GLuint rbid = g_vren.fbos[g_vren.scene_fbo].depth_rbo;
+        if (rbid != 0 && rbid < VREN_MAX_RBOS) g_vren.rbos[rbid].stencil_written = true;
+    }
+    g_vren.frame_draws++;
+    if (g_vren.last_draw_prog != pid) {
+        g_vren.last_draw_prog = pid;
+        g_vren.frame_prog_switches++;
+    }
+    uint32_t tris = 0;
+    if (mode == GL_TRIANGLES)                          tris = idx_count / 3u;
+    else if (mode == GL_TRIANGLE_STRIP || mode == GL_TRIANGLE_FAN) tris = (idx_count >= 3u) ? (idx_count - 2u) : 0u;
+    g_vren.frame_tris += tris;
+    if (g_vren.ov.dump_active) {
+        vrenOverlayOnDraw(mode, idx_count, tris);
+    }
+}
+
+void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
+    if (count <= 0 || first < 0) return;
+
+    if (mode == GL_LINE_STRIP || mode == GL_LINE_LOOP) {
+        if (count < 2) return;
+        uint32_t segs = (mode == GL_LINE_LOOP) ? (uint32_t)count : (uint32_t)(count - 1);
+        uint32_t lcnt = segs * 2u;
+        uint16_t *idx = (uint16_t *)vrenAllocScratch(lcnt * sizeof(uint16_t), 4u);
+        if (!idx) return;
+        for (GLsizei i = 0; i < count - 1; ++i) {
+            idx[i * 2 + 0] = (uint16_t)i;
+            idx[i * 2 + 1] = (uint16_t)(i + 1);
+        }
+        if (mode == GL_LINE_LOOP) {
+            idx[(count - 1) * 2 + 0] = (uint16_t)(count - 1);
+            idx[(count - 1) * 2 + 1] = 0u;
+        }
+        submitDraw(GL_LINES, SCE_GXM_INDEX_FORMAT_U16, idx, lcnt, (uint32_t)first, (uint32_t)count);
+        return;
+    }
+
+    /* Both VBO and client streams shift their base pointer by first * stride, so indices always run 0..count-1 */
+    if ((uint32_t)count <= 64000u && g_vren.seq_idx_u16) {
+        submitDraw(mode, SCE_GXM_INDEX_FORMAT_U16, g_vren.seq_idx_u16,
+                   (uint32_t)count, (uint32_t)first, (uint32_t)count);
+    } else {
+        uint32_t *idx = (uint32_t *)vrenAllocScratch((uint32_t)count * sizeof(uint32_t), 4u);
+        if (!idx) return;
+        for (GLsizei i = 0; i < count; ++i) idx[i] = (uint32_t)i;
+        submitDraw(mode, SCE_GXM_INDEX_FORMAT_U32, idx,
+                   (uint32_t)count, (uint32_t)first, (uint32_t)count);
+    }
+}
+
+void glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid *indices) {
+    if (count <= 0) return;
+
+    SceGxmIndexFormat fmt = (type == GL_UNSIGNED_INT) ? SCE_GXM_INDEX_FORMAT_U32 : SCE_GXM_INDEX_FORMAT_U16;
+    uint32_t idx_size = (fmt == SCE_GXM_INDEX_FORMAT_U32) ? 4u : 2u;
+    const void *gpu_idx = NULL;
+    uint32_t draw_count = (uint32_t)count;
+
+    if (mode == GL_LINE_STRIP) {
+        if (count < 2) return;
+        const void *src_idx = indices;
+        if (g_vren.st.bound_ibo != 0 && g_vren.st.bound_ibo < VREN_MAX_BUFFERS && g_vren.buffers[g_vren.st.bound_ibo].data) {
+            src_idx = (const uint8_t *)g_vren.buffers[g_vren.st.bound_ibo].data + (uintptr_t)indices;
+        }
+        if (!src_idx) return;
+        draw_count = (uint32_t)(count - 1) * 2u;
+        void *staged = vrenAllocScratch(draw_count * idx_size, 4u);
+        if (!staged) return;
+        if (fmt == SCE_GXM_INDEX_FORMAT_U16) {
+            const uint16_t *s16 = (const uint16_t *)src_idx;
+            uint16_t *d16 = (uint16_t *)staged;
+            for (GLsizei i = 0; i < count - 1; ++i) { d16[i * 2] = s16[i]; d16[i * 2 + 1] = s16[i + 1]; }
+        } else {
+            const uint32_t *s32 = (const uint32_t *)src_idx;
+            uint32_t *d32 = (uint32_t *)staged;
+            for (GLsizei i = 0; i < count - 1; ++i) { d32[i * 2] = s32[i]; d32[i * 2 + 1] = s32[i + 1]; }
+        }
+        gpu_idx = staged;
+        mode = GL_LINES;
+    } else if (g_vren.st.bound_ibo != 0 && g_vren.st.bound_ibo < VREN_MAX_BUFFERS && g_vren.buffers[g_vren.st.bound_ibo].data) {
+        gpu_idx = (const uint8_t *)g_vren.buffers[g_vren.st.bound_ibo].data + (uintptr_t)indices;
+    } else {
+        if (!indices) return;
+        void *staged = vrenAllocScratch((uint32_t)count * idx_size, 4u);
+        if (!staged) return;
+        memcpy(staged, indices, (uint32_t)count * idx_size);
+        gpu_idx = staged;
+    }
+
+    /* O(1) check: only compute max_index when any enabled attribute uses client memory (vbo_id == 0) */
+    uint32_t client_count = draw_count;
+    if (g_vren.st.client_attr_mask != 0u) {
+        uint32_t max_i = 0;
+        if (fmt == SCE_GXM_INDEX_FORMAT_U16) {
+            const uint16_t *p16 = (const uint16_t *)gpu_idx;
+            for (uint32_t i = 0; i < draw_count; ++i) {
+                if (p16[i] > max_i) max_i = p16[i];
+            }
+        } else {
+            const uint32_t *p32 = (const uint32_t *)gpu_idx;
+            for (uint32_t i = 0; i < draw_count; ++i) {
+                if (p32[i] > max_i) max_i = p32[i];
+            }
+        }
+        client_count = max_i + 1u;
+    }
+
+    submitDraw(mode, fmt, gpu_idx, draw_count, 0u, client_count);
+}
+
+/* --- Clear Implementation (Hardware tile-clear for depth/stencil + fullscreen Cg pass) --- */
+
+void glClear(GLbitfield mask) {
+    if (!g_vren.initialized || mask == 0) return;
+
+    bool want_color   = (mask & GL_COLOR_BUFFER_BIT) != 0;
+    bool want_depth   = (mask & GL_DEPTH_BUFFER_BIT) != 0;
+    bool want_stencil = (mask & GL_STENCIL_BUFFER_BIT) != 0;
+    bool scissored    = g_vren.st.scissor_enabled;
+    bool same_scene   = g_vren.in_scene && (g_vren.scene_fbo == g_vren.st.bound_fbo);
+
+    /* Fast path: start-of-scene unscissored depth+stencil clear uses free GXM tile clear */
+    bool hw_ds_clear = false;
+    if (!same_scene && !scissored && (want_depth || want_stencil)) {
+        GLuint fid = g_vren.st.bound_fbo;
+        if (fid == 0) {
+            /* Main display depth surface always starts fresh per scene */
+            hw_ds_clear = true;
+        } else if (fid < VREN_MAX_FBOS && g_vren.fbos[fid].used) {
+            GLuint rbid = g_vren.fbos[fid].depth_rbo;
+            if (rbid != 0 && rbid < VREN_MAX_RBOS && g_vren.rbos[rbid].valid) {
+                if ((want_depth && (want_stencil || !g_vren.rbos[rbid].stencil_written)) ||
+                    g_vren.rbos[rbid].clear_on_next_load) {
+                    g_vren.rbos[rbid].clear_on_next_load = true;
+                    g_vren.rbos[rbid].stencil_written    = false;
+                    hw_ds_clear = true;
+                }
+            }
+        }
+    }
+
+    bool need_quad_depth   = want_depth && !hw_ds_clear &&
+                             (scissored || !same_scene || g_vren.drew_in_scene || g_vren.scene_bg_depth != g_vren.st.clear_depth);
+    bool need_quad_stencil = want_stencil && !hw_ds_clear &&
+                             (scissored || !same_scene || g_vren.drew_in_scene || g_vren.scene_bg_stencil != (uint8_t)(g_vren.st.clear_stencil & 0xFF));
+
+    vrenGxmEnsureScene();
+    if (!want_color && !need_quad_depth && !need_quad_stencil) return;
+    if (!g_vren.clear_ready) return;
+
+    uint32_t rt_w = g_vren.fb_width;
+    uint32_t rt_h = g_vren.fb_height;
+    bool is_fbo   = false;
+    vrenGxmGetActiveTargetSize(&rt_w, &rt_h, &is_fbo);
+
+    SceGxmContext *ctx = g_vren.gxm_ctx;
+    if (scissored) {
+        int x0 = g_vren.st.sc_x;
+        int y0 = is_fbo ? g_vren.st.sc_y : ((int)rt_h - (g_vren.st.sc_y + g_vren.st.sc_h));
+        int x1 = x0 + g_vren.st.sc_w - 1;
+        int y1 = y0 + g_vren.st.sc_h - 1;
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        if (x1 >= (int)rt_w) x1 = (int)rt_w - 1;
+        if (y1 >= (int)rt_h) y1 = (int)rt_h - 1;
+        if (x1 < x0 || y1 < y0) return;
+        sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_OUTSIDE, (uint32_t)x0, (uint32_t)y0, (uint32_t)x1, (uint32_t)y1);
+    } else {
+        sceGxmSetRegionClip(ctx, SCE_GXM_REGION_CLIP_NONE, 0, 0, rt_w - 1u, rt_h - 1u);
+    }
+
+    GLuint saved_prog = g_vren.st.active_program;
+
+    sceGxmSetViewportEnable(ctx, SCE_GXM_VIEWPORT_ENABLED);
+    vrenGxmSetViewportVfp(ctx,
+                         0.5f * (float)rt_w, 0.5f * (float)rt_w,
+                         0.5f * (float)rt_h, is_fbo ? (0.5f * (float)rt_h) : (-0.5f * (float)rt_h),
+                         0.5f, 0.5f);
+    sceGxmSetCullMode(ctx, SCE_GXM_CULL_NONE);
+    sceGxmSetFrontPolygonMode(ctx, SCE_GXM_POLYGON_MODE_TRIANGLE_FILL);
+    sceGxmSetBackPolygonMode(ctx, SCE_GXM_POLYGON_MODE_TRIANGLE_FILL);
+    sceGxmSetFrontDepthFunc(ctx, SCE_GXM_DEPTH_FUNC_ALWAYS);
+    sceGxmSetBackDepthFunc(ctx, SCE_GXM_DEPTH_FUNC_ALWAYS);
+    sceGxmSetFrontDepthWriteEnable(ctx, need_quad_depth ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED);
+    sceGxmSetBackDepthWriteEnable(ctx,  need_quad_depth ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED);
+
+    if (need_quad_stencil) {
+        if (g_vren.scene_fbo != 0 && g_vren.scene_fbo < VREN_MAX_FBOS) {
+            GLuint rbid = g_vren.fbos[g_vren.scene_fbo].depth_rbo;
+            if (rbid != 0 && rbid < VREN_MAX_RBOS) g_vren.rbos[rbid].stencil_written = true;
+        }
+        uint8_t wmask = (uint8_t)(g_vren.st.stencil_wmask & 0xFFu);
+        uint8_t sref  = (uint8_t)(g_vren.st.clear_stencil & 0xFF);
+        sceGxmSetFrontStencilFunc(ctx, SCE_GXM_STENCIL_FUNC_ALWAYS,
+                                  SCE_GXM_STENCIL_OP_REPLACE, SCE_GXM_STENCIL_OP_REPLACE, SCE_GXM_STENCIL_OP_REPLACE,
+                                  0xFFu, wmask);
+        sceGxmSetBackStencilFunc(ctx,  SCE_GXM_STENCIL_FUNC_ALWAYS,
+                                  SCE_GXM_STENCIL_OP_REPLACE, SCE_GXM_STENCIL_OP_REPLACE, SCE_GXM_STENCIL_OP_REPLACE,
+                                  0xFFu, wmask);
+        sceGxmSetFrontStencilRef(ctx, sref);
+        sceGxmSetBackStencilRef(ctx,  sref);
+    } else {
+        sceGxmSetFrontStencilFunc(ctx, SCE_GXM_STENCIL_FUNC_ALWAYS,
+                                  SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP,
+                                  0xFFu, 0x00u);
+        sceGxmSetBackStencilFunc(ctx,  SCE_GXM_STENCIL_FUNC_ALWAYS,
+                                  SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP, SCE_GXM_STENCIL_OP_KEEP,
+                                  0xFFu, 0x00u);
+    }
+
+    VrenProgramObj *cprog = &g_vren.programs[g_vren.clear_prog];
+
+    SceGxmVertexAttribute va;
+    va.streamIndex    = 0;
+    va.offset         = 0;
+    va.format         = SCE_GXM_ATTRIBUTE_FORMAT_F32;
+    va.componentCount = 2;
+    va.regIndex       = g_vren.clear_pos_reg;
+
+    SceGxmVertexStream vs;
+    vs.stride      = sizeof(float) * 2u;
+    vs.indexSource = SCE_GXM_INDEX_SOURCE_INDEX_16BIT;
+
+    SceGxmBlendInfo bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.colorMask = want_color ? g_vren.st.color_mask : SCE_GXM_COLOR_MASK_NONE;
+    bi.colorFunc = SCE_GXM_BLEND_FUNC_NONE;
+    bi.alphaFunc = SCE_GXM_BLEND_FUNC_NONE;
+    bi.colorSrc  = SCE_GXM_BLEND_FACTOR_ONE;
+    bi.colorDst  = SCE_GXM_BLEND_FACTOR_ZERO;
+    bi.alphaSrc  = SCE_GXM_BLEND_FACTOR_ONE;
+    bi.alphaDst  = SCE_GXM_BLEND_FACTOR_ZERO;
+
+    SceGxmVertexProgram   *vp = resolvePatchedVP(cprog, &va, 1, &vs, 1);
+    SceGxmFragmentProgram *fp = resolvePatchedFP(cprog, &bi, activeTargetMsaa());
+    if (vp && fp) {
+        g_vren.st.active_program = g_vren.clear_prog;
+        glUniform4f(g_vren.clear_u_color,
+                    g_vren.st.clear_color[0], g_vren.st.clear_color[1],
+                    g_vren.st.clear_color[2], g_vren.st.clear_color[3]);
+        glUniform1f(g_vren.clear_u_depth, g_vren.st.clear_depth * 2.0f - 1.0f);
+
+        sceGxmSetVertexProgram(ctx, vp);
+        sceGxmSetFragmentProgram(ctx, fp);
+        bindProgramUniformsAndSamplers(g_vren.clear_prog, cprog, true, true);
+        sceGxmSetVertexStream(ctx, 0, g_vren.clear_vtx_gpu);
+        sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, g_vren.clear_idx_gpu, 3);
+        g_vren.frame_draws++;
+    }
+
+    g_vren.st.active_program = saved_prog;
+    g_vren.st.dirty_mask = VREN_DIRTY_ALL;
+    vrenGxmInvalidateBindings();
+}
