@@ -265,9 +265,8 @@ void vrenStateApplyToGxm(void) {
     if (dirty & VREN_DIRTY_CULL) {
         SceGxmCullMode cm = SCE_GXM_CULL_NONE;
         if (st->cull_enabled && (g_vren.in_splash || g_vren.ov.cull_override != 1)) {
-            if (st->cull_mode == GL_FRONT_AND_BACK) {
-                cm = SCE_GXM_CULL_CW;
-            } else {
+            /* GL_FRONT_AND_BACK is handled in submitDraw: GXM cannot cull both faces. */
+            if (st->cull_mode != GL_FRONT_AND_BACK) {
                 bool cull_back = (st->cull_mode == GL_BACK);
                 bool ccw_front = (st->front_face == GL_CCW);
                 bool want_cw   = (cull_back == ccw_front);
@@ -405,6 +404,8 @@ void glGetIntegerv(GLenum pname, GLint *params) {
     if (!params) return;
     switch (pname) {
         case GL_MAX_TEXTURE_SIZE: *params = 4096; break;
+        case GL_PACK_ALIGNMENT: *params = g_vren.st.pack_align; break;
+        case GL_UNPACK_ALIGNMENT: *params = g_vren.st.unpack_align; break;
         case GL_VIEWPORT:
             params[0] = g_vren.st.vp_x;
             params[1] = g_vren.st.vp_y;
@@ -416,9 +417,16 @@ void glGetIntegerv(GLenum pname, GLint *params) {
 }
 
 void glPixelStorei(GLenum pname, GLint param) {
-    if (param != 1 && param != 2 && param != 4 && param != 8) return;
-    if (pname == GL_UNPACK_ALIGNMENT)    g_vren.st.unpack_align = param;
-    else if (pname == GL_PACK_ALIGNMENT) g_vren.st.pack_align   = param;
+    if (pname != GL_PACK_ALIGNMENT && pname != GL_UNPACK_ALIGNMENT) {
+        g_vren.st.last_error = GL_INVALID_ENUM;
+        return;
+    }
+    if (param != 1 && param != 2 && param != 4 && param != 8) {
+        g_vren.st.last_error = GL_INVALID_VALUE;
+        return;
+    }
+    if (pname == GL_UNPACK_ALIGNMENT) g_vren.st.unpack_align = param;
+    else                            g_vren.st.pack_align   = param;
 }
 
 void glViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
@@ -1061,8 +1069,12 @@ static void submitDraw(GLenum mode, SceGxmIndexFormat idx_fmt, const void *idx_g
     GLuint pid = g_vren.st.active_program;
     if (pid == 0 || pid >= VREN_MAX_PROGRAMS || !g_vren.programs[pid].linked) return;
     if (idx_count == 0 || !idx_gpu) return;
+    if (g_vren.st.cull_enabled && g_vren.st.cull_mode == GL_FRONT_AND_BACK &&
+        (g_vren.in_splash || g_vren.ov.cull_override != 1) &&
+        (mode == GL_TRIANGLES || mode == GL_TRIANGLE_STRIP || mode == GL_TRIANGLE_FAN)) return;
 
     vrenGxmEnsureScene();
+    if (!g_vren.in_scene) return;
     if (g_vren.st.dirty_mask) {
         vrenStateApplyToGxm();
     }
@@ -1294,24 +1306,58 @@ static void submitDraw(GLenum mode, SceGxmIndexFormat idx_fmt, const void *idx_g
     }
 }
 
+/* GXM supports 16- and 32-bit indices, not GLES byte indices or line loops. */
+static uint32_t readDrawIndex(const void *src, GLenum type, uint32_t i) {
+    if (!src) return i; /* Sequential indices for glDrawArrays. */
+    if (type == GL_UNSIGNED_BYTE) return ((const uint8_t *)src)[i];
+    if (type == GL_UNSIGNED_SHORT) return ((const uint16_t *)src)[i];
+    return ((const uint32_t *)src)[i];
+}
+
+static void *stageLineIndices(GLenum mode, const void *src, GLenum type,
+                              uint32_t count, SceGxmIndexFormat fmt, uint32_t *out_count) {
+    if (count < 2u) return NULL;
+    uint32_t segs = mode == GL_LINE_LOOP ? count : count - 1u;
+    uint32_t index_size = fmt == SCE_GXM_INDEX_FORMAT_U32 ? 4u : 2u;
+    if (segs > UINT32_MAX / (2u * index_size)) {
+        g_vren.st.last_error = GL_OUT_OF_MEMORY;
+        return NULL;
+    }
+    *out_count = segs * 2u;
+    void *dst = vrenAllocScratch(*out_count * index_size, 4u);
+    if (!dst) return NULL;
+    for (uint32_t i = 0; i < segs; ++i) {
+        uint32_t a = readDrawIndex(src, type, i);
+        uint32_t b = readDrawIndex(src, type, i + 1u == count ? 0u : i + 1u);
+        if (fmt == SCE_GXM_INDEX_FORMAT_U16) {
+            ((uint16_t *)dst)[i * 2u] = (uint16_t)a;
+            ((uint16_t *)dst)[i * 2u + 1u] = (uint16_t)b;
+        } else {
+            ((uint32_t *)dst)[i * 2u] = a;
+            ((uint32_t *)dst)[i * 2u + 1u] = b;
+        }
+    }
+    return dst;
+}
+
 void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
-    if (count <= 0 || first < 0) return;
+    if (mode > GL_TRIANGLE_FAN) {
+        g_vren.st.last_error = GL_INVALID_ENUM;
+        return;
+    }
+    if (count < 0 || first < 0) {
+        g_vren.st.last_error = GL_INVALID_VALUE;
+        return;
+    }
+    if (count == 0) return;
 
     if (mode == GL_LINE_STRIP || mode == GL_LINE_LOOP) {
-        if (count < 2) return;
-        uint32_t segs = (mode == GL_LINE_LOOP) ? (uint32_t)count : (uint32_t)(count - 1);
-        uint32_t lcnt = segs * 2u;
-        uint16_t *idx = (uint16_t *)vrenAllocScratch(lcnt * sizeof(uint16_t), 4u);
+        SceGxmIndexFormat fmt = (uint32_t)count <= 65536u
+                              ? SCE_GXM_INDEX_FORMAT_U16 : SCE_GXM_INDEX_FORMAT_U32;
+        uint32_t lcnt;
+        void *idx = stageLineIndices(mode, NULL, GL_UNSIGNED_INT, (uint32_t)count, fmt, &lcnt);
         if (!idx) return;
-        for (GLsizei i = 0; i < count - 1; ++i) {
-            idx[i * 2 + 0] = (uint16_t)i;
-            idx[i * 2 + 1] = (uint16_t)(i + 1);
-        }
-        if (mode == GL_LINE_LOOP) {
-            idx[(count - 1) * 2 + 0] = (uint16_t)(count - 1);
-            idx[(count - 1) * 2 + 1] = 0u;
-        }
-        submitDraw(GL_LINES, SCE_GXM_INDEX_FORMAT_U16, idx, lcnt, (uint32_t)first, (uint32_t)count);
+        submitDraw(GL_LINES, fmt, idx, lcnt, (uint32_t)first, (uint32_t)count);
         return;
     }
 
@@ -1320,6 +1366,10 @@ void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
         submitDraw(mode, SCE_GXM_INDEX_FORMAT_U16, g_vren.seq_idx_u16,
                    (uint32_t)count, (uint32_t)first, (uint32_t)count);
     } else {
+        if ((uint32_t)count > UINT32_MAX / sizeof(uint32_t)) {
+            g_vren.st.last_error = GL_OUT_OF_MEMORY;
+            return;
+        }
         uint32_t *idx = (uint32_t *)vrenAllocScratch((uint32_t)count * sizeof(uint32_t), 4u);
         if (!idx) return;
         for (GLsizei i = 0; i < count; ++i) idx[i] = (uint32_t)i;
@@ -1329,41 +1379,48 @@ void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
 }
 
 void glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid *indices) {
-    if (count <= 0) return;
+    if (mode > GL_TRIANGLE_FAN ||
+        (type != GL_UNSIGNED_BYTE && type != GL_UNSIGNED_SHORT && type != GL_UNSIGNED_INT)) {
+        g_vren.st.last_error = GL_INVALID_ENUM;
+        return;
+    }
+    if (count < 0) {
+        g_vren.st.last_error = GL_INVALID_VALUE;
+        return;
+    }
+    if (count == 0) return;
 
     SceGxmIndexFormat fmt = (type == GL_UNSIGNED_INT) ? SCE_GXM_INDEX_FORMAT_U32 : SCE_GXM_INDEX_FORMAT_U16;
     uint32_t idx_size = (fmt == SCE_GXM_INDEX_FORMAT_U32) ? 4u : 2u;
     const void *gpu_idx = NULL;
     uint32_t draw_count = (uint32_t)count;
+    bool has_ibo = g_vren.st.bound_ibo != 0 && g_vren.st.bound_ibo < VREN_MAX_BUFFERS
+                   && g_vren.buffers[g_vren.st.bound_ibo].data;
+    const void *src_idx = has_ibo
+        ? (const uint8_t *)g_vren.buffers[g_vren.st.bound_ibo].data + (uintptr_t)indices
+        : indices;
+    if (!src_idx) return;
 
-    if (mode == GL_LINE_STRIP) {
-        if (count < 2) return;
-        const void *src_idx = indices;
-        if (g_vren.st.bound_ibo != 0 && g_vren.st.bound_ibo < VREN_MAX_BUFFERS && g_vren.buffers[g_vren.st.bound_ibo].data) {
-            src_idx = (const uint8_t *)g_vren.buffers[g_vren.st.bound_ibo].data + (uintptr_t)indices;
+    if (mode == GL_LINE_STRIP || mode == GL_LINE_LOOP) {
+        gpu_idx = stageLineIndices(mode, src_idx, type, draw_count, fmt, &draw_count);
+        if (!gpu_idx) return;
+        mode = GL_LINES;
+    } else if (type == GL_UNSIGNED_BYTE) {
+        uint16_t *staged = (uint16_t *)vrenAllocScratch(draw_count * sizeof(uint16_t), 4u);
+        if (!staged) return;
+        for (uint32_t i = 0; i < draw_count; ++i)
+            staged[i] = ((const uint8_t *)src_idx)[i];
+        gpu_idx = staged;
+    } else if (has_ibo) {
+        gpu_idx = src_idx;
+    } else {
+        if (draw_count > UINT32_MAX / idx_size) {
+            g_vren.st.last_error = GL_OUT_OF_MEMORY;
+            return;
         }
-        if (!src_idx) return;
-        draw_count = (uint32_t)(count - 1) * 2u;
         void *staged = vrenAllocScratch(draw_count * idx_size, 4u);
         if (!staged) return;
-        if (fmt == SCE_GXM_INDEX_FORMAT_U16) {
-            const uint16_t *s16 = (const uint16_t *)src_idx;
-            uint16_t *d16 = (uint16_t *)staged;
-            for (GLsizei i = 0; i < count - 1; ++i) { d16[i * 2] = s16[i]; d16[i * 2 + 1] = s16[i + 1]; }
-        } else {
-            const uint32_t *s32 = (const uint32_t *)src_idx;
-            uint32_t *d32 = (uint32_t *)staged;
-            for (GLsizei i = 0; i < count - 1; ++i) { d32[i * 2] = s32[i]; d32[i * 2 + 1] = s32[i + 1]; }
-        }
-        gpu_idx = staged;
-        mode = GL_LINES;
-    } else if (g_vren.st.bound_ibo != 0 && g_vren.st.bound_ibo < VREN_MAX_BUFFERS && g_vren.buffers[g_vren.st.bound_ibo].data) {
-        gpu_idx = (const uint8_t *)g_vren.buffers[g_vren.st.bound_ibo].data + (uintptr_t)indices;
-    } else {
-        if (!indices) return;
-        void *staged = vrenAllocScratch((uint32_t)count * idx_size, 4u);
-        if (!staged) return;
-        memcpy(staged, indices, (uint32_t)count * idx_size);
+        memcpy(staged, src_idx, draw_count * idx_size);
         gpu_idx = staged;
     }
 
@@ -1425,6 +1482,7 @@ void glClear(GLbitfield mask) {
                              (scissored || !same_scene || g_vren.drew_in_scene || g_vren.scene_bg_stencil != (uint8_t)(g_vren.st.clear_stencil & 0xFF));
 
     vrenGxmEnsureScene();
+    if (!g_vren.in_scene) return;
     if (!want_color && !need_quad_depth && !need_quad_stencil) return;
     if (!g_vren.clear_ready) return;
 
