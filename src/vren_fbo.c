@@ -372,9 +372,13 @@ void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format
     uint32_t fb_w = 0, fb_h = 0, stride_px = 0;
     bool flip_y = false;
 
-    if (g_vren.st.bound_fbo != 0 && g_vren.st.bound_fbo < VREN_MAX_FBOS &&
-        g_vren.fbos[g_vren.st.bound_fbo].rt_valid) {
-        VrenFramebufferObj *f = &g_vren.fbos[g_vren.st.bound_fbo];
+    GLuint fid = g_vren.st.bound_fbo;
+    if (fid != 0) {
+        if (fid >= VREN_MAX_FBOS || !g_vren.fbos[fid].used || !vrenFboEnsureReady(&g_vren.fbos[fid])) {
+            g_vren.st.last_error = GL_INVALID_FRAMEBUFFER_OPERATION;
+            return;
+        }
+        VrenFramebufferObj *f = &g_vren.fbos[fid];
         VrenTextureObj *t = &g_vren.textures[f->color_tex];
         src_base  = (const uint8_t *)t->data;
         fb_w      = t->width;
@@ -392,6 +396,9 @@ void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format
     if (!src_base) return;
 
     uint8_t *dst = (uint8_t *)pixels;
+    size_t alignment = (size_t)g_vren.st.pack_align;
+    size_t row_bytes = (size_t)width * 4u;
+    size_t row_stride = (row_bytes + alignment - 1u) & ~(alignment - 1u);
     for (GLsizei row = 0; row < height; ++row) {
         int sy = y + row;
         if (sy < 0 || sy >= (int)fb_h) continue;
@@ -399,7 +406,7 @@ void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format
         int sx0 = (x < 0) ? 0 : x;
         int sx1 = ((x + width) > (int)fb_w) ? (int)fb_w : (x + width);
         if (sx1 <= sx0) continue;
-        memcpy(dst + ((size_t)row * (size_t)width + (size_t)(sx0 - x)) * 4u,
+        memcpy(dst + (size_t)row * row_stride + (size_t)(sx0 - x) * 4u,
                src_base + ((size_t)mem_y * (size_t)stride_px + (size_t)sx0) * 4u,
                (size_t)(sx1 - sx0) * 4u);
     }
