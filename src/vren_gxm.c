@@ -486,7 +486,11 @@ void vrenGxmEnsureScene(void) {
 
     GLuint fid = g_vren.st.bound_fbo;
     int r = 0;
-    if (fid != 0 && fid < VREN_MAX_FBOS && g_vren.fbos[fid].used && vrenFboEnsureReady(&g_vren.fbos[fid])) {
+    if (fid != 0) {
+        if (fid >= VREN_MAX_FBOS || !g_vren.fbos[fid].used || !vrenFboEnsureReady(&g_vren.fbos[fid])) {
+            g_vren.st.last_error = GL_INVALID_FRAMEBUFFER_OPERATION;
+            return;
+        }
         VrenFramebufferObj *f = &g_vren.fbos[fid];
         SceGxmDepthStencilSurface *ds = NULL;
         if (f->depth_rbo != 0 && f->depth_rbo < VREN_MAX_RBOS && g_vren.rbos[f->depth_rbo].valid) {
@@ -696,6 +700,10 @@ void vrenSwapBuffersEx(bool wait_vblank, bool update_common_dialog) {
     GLuint prev_fbo = g_vren.st.bound_fbo;
     g_vren.st.bound_fbo = 0;
     vrenGxmEnsureScene();
+    if (!g_vren.in_scene) {
+        g_vren.st.bound_fbo = prev_fbo;
+        return;
+    }
 
     /* Render in-game stats HUD & SELECT options overlay over the screen framebuffer */
     if (!g_vren.in_splash && g_vren.cfg.enable_overlay && g_vren.ov.ready) {
