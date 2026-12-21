@@ -4,7 +4,7 @@
 #include <string.h>
 
 /*
- * Clean-room GPU memory manager for VitaRender:
+ * Independent GPU memory manager for VitaRender:
  * - Off-pool CPU metadata (doubly-linked free-list with block splitting & coalescing)
  * - Open-addressing pointer lookup table for O(1) vrenFree / vrenDeferredFree
  * - Per-frame lock-free bump scratch ring in GPU-mapped uncached LPDDR

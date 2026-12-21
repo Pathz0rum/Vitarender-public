@@ -6,7 +6,7 @@
 #include <psp2/io/fcntl.h>
 
 /*
- * VitaRender Clean-Room Baseline JFIF JPEG Encoder (4:2:0 YCbCr).
+ * VitaRender Baseline JFIF JPEG Encoder (4:2:0 YCbCr).
  *
  * Implements standard ITU-T T.81 / JFIF baseline DCT encoding from scratch
  * (Annex K luminance/chrominance quantization & Huffman tables, separable

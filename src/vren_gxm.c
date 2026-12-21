@@ -642,7 +642,7 @@ bool vrenInit(const VrenConfig *user_cfg) {
 
     vrenStateReset(g_vren.fb_width, g_vren.fb_height);
 
-    /* Initialize clean-room SceShaccCg runtime compiler */
+    /* Initialize SceShaccCg runtime compiler */
     if (!vrenInitShaderCompiler(cfg.shacccg_path)) {
         vrenLog("warn: runtime Cg compiler not ready (precompiled GXP only)");
     } else {

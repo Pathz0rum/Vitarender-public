@@ -5,7 +5,7 @@
 
 /*
  * VitaRender Texture & Sampler Manager.
- * Clean-room implementation directly over SceGxmTexture.
+ * Direct implementation over SceGxmTexture.
  * - Power-of-two textures use PowerVR SGX543 Morton Z-order swizzling
  *   (sceGxmTextureInitSwizzled) so GL_REPEAT & GL_MIRRORED_REPEAT work natively
  *   on real PS Vita hardware with optimal 2D cache locality.

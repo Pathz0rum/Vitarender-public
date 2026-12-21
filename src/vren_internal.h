@@ -507,7 +507,7 @@ int   vrenInputPollReal(SceCtrlData *out);
 int   vrenInputPollTouchFront(SceTouchData *out);
 bool  vrenIsTouchBlocked(void);
 
-/* Clean-room Baseline JPEG screenshot encoder */
+/* Self-contained Baseline JPEG screenshot encoder */
 bool  vrenWriteJpegRgba(const char *path, const uint8_t *rgba,
                         uint32_t width, uint32_t height, uint32_t stride_px, int quality);
 

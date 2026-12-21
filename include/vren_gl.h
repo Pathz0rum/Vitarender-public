@@ -2,7 +2,7 @@
 #define VREN_GL_H
 
 /*
- * VitaRender - Clean-room OpenGL ES 2.0 / GL Core API surface.
+ * VitaRender - OpenGL ES 2.0 / GL Core API surface.
  * Based strictly on public Khronos OpenGL ES 2.0 specification constants & types.
  */
 

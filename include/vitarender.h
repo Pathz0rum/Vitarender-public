@@ -2,7 +2,7 @@
 #define VITARENDER_H
 
 /*
- * VitaRender - Clean-room SceGxm graphics runtime & OpenGL ES 2.0 layer
+ * VitaRender - Independent SceGxm graphics runtime & OpenGL ES 2.0 layer
  * for PlayStation Vita (PowerVR SGX543MP4+).
  *
  * Released into the public domain under The Unlicense (see LICENSE).

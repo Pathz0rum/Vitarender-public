@@ -6,7 +6,7 @@
 
 # VitaRender
 
-A clean-room PlayStation Vita (`SceGxm` / PowerVR SGX543MP4+) graphics runtime and OpenGL ES 2.0 layer built from scratch directly over VitaSDK system stubs, with zero third-party wrapper or copyleft dependencies.
+An independent PlayStation Vita (`SceGxm` / PowerVR SGX543MP4+) graphics runtime and OpenGL ES 2.0 layer built directly over VitaSDK system stubs, with zero third-party wrapper or copyleft dependencies.
 
 Released into the **public domain ([The Unlicense](LICENSE))**: use it in open-source, closed-source, personal, or commercial projects with no restrictions.
 
@@ -18,7 +18,7 @@ Released into the **public domain ([The Unlicense](LICENSE))**: use it in open-s
 - **Direct `SceGxm` Lifecycle (`src/vren_gxm.c`):** Immediate context, configurable VDM/vertex/fragment/USSE ring buffers, double or triple buffered swapchain, tiled `S8D24` depth/stencil, display queue callback, `SceCommonDialog` integration, and multi-target FBO scene switching.
 - **Live Hardware Anti-Aliasing (`MSAA 1x / 2x / 4x`):** Runtime switchable hardware MSAA (`SCE_GXM_MULTISAMPLE_NONE`, `2X`, `4X`) with automatic color downscale resolve, hardware-accurate `1×2` / `2×2` depth-stencil sample layouts, automatic VRAM pool fallback, and per-MSAA patched fragment program caching.
 - **Off-Pool GPU Memory Manager (`src/vren_mem.c`):** CPU-side free-list allocator with alignment and coalescing across `CDRAM`, GPU-mapped uncached `LPDDR`, cached `LPDDR`, and `USSE` pools, plus a lock-free per-frame bump scratch ring (`vrenAllocScratch`) and frame-delayed garbage collector (`vrenDeferredFree`).
-- **Clean-Room Runtime Cg Compiler (`src/vren_shader.c`):** Direct wrapper over Sony's `SceShaccCg_stub` (`ur0:data/libshacccg.suprx`), precompiled `.gxp` loader (`glShaderBinary`), `SceGxmShaderPatcher` integration, dynamic uniform array & sampler reflection, and built-in fullscreen clear pipeline.
+- **Runtime Cg Compiler (`src/vren_shader.c`):** Direct wrapper over Sony's `SceShaccCg_stub` (`ur0:data/libshacccg.suprx`), precompiled `.gxp` loader (`glShaderBinary`), `SceGxmShaderPatcher` integration, dynamic uniform array & sampler reflection, and built-in fullscreen clear pipeline.
 - **Textures & Hardware Compression (`src/vren_texture.c`):** Linear, strided, and Morton-swizzled textures (`RGBA8`, `RGB8`, `RGB565`, `RGBA4444`, `RGBA5551`, `L8`, `A8`), hardware S3TC `DXT1`/`DXT3`/`DXT5` block-swizzled textures (`glCompressedTexImage2D` → `UBC1`/`UBC2`/`UBC3`, POT & NPOT), filtering overrides, and automatic VRAM → RAM spillover.
 - **Framebuffers & Renderbuffers (`src/vren_fbo.c`):** Offscreen `SceGxmRenderTarget` color attachments and tiled `S8D24` depth/stencil renderbuffers (`glFramebufferTexture2D`, `glFramebufferRenderbuffer`, `glCheckFramebufferStatus`, `glReadPixels`).
 - **Fast GLES2 Draw Core (`src/vren_state.c`):** VBOs/IBOs, zero-copy external GPU buffers (`vrenBufferDataExternal`), interleaved vertex stream coalescing, NEON-accelerated uniform buffer uploads, zero-copy sequential index buffer for `glDrawArrays`, MRU cached `SceGxmVertexProgram` / `SceGxmFragmentProgram` variants, and FBO-aware Y-orientation & culling.
@@ -57,7 +57,7 @@ VitaRender/
 │   ├── vren_fbo.c              # Offscreen FBOs (with optional MSAA) & depth/stencil RBOs
 │   ├── vren_state.c            # GLES2 pipeline state machine & NEON draw core
 │   ├── vren_overlay.c          # Performance HUDs, L+R+SELECT menu, themes, touch screenshots, Dev Tools
-│   ├── vren_jpeg.c             # Clean-room baseline 4:2:0 JFIF JPEG encoder (zero external deps)
+│   ├── vren_jpeg.c             # Self-contained baseline 4:2:0 JFIF JPEG encoder (zero external deps)
 │   ├── vren_splash.c           # 3.0s minimalist 2D Engine Card intro
 │   ├── vren_input.c            # Raw controller polling & menu grace window
 │   ├── vren_input_wrap.c       # Optional --wrap input blocker library
@@ -224,7 +224,7 @@ For runtime Cg compilation (`glShaderSource` + `glCompileShader`), the target PS
 Planned improvements to broaden engine and game-port compatibility:
 
 - [x] **Persistent disk `.gxp` shader cache** (`ux0:data/vitarender/cache/`) to skip runtime Cg recompilation on repeat launches and eliminate shader-compile stutters.
-- [ ] **Extended texture & memory helpers:** `glCompressedTexSubImage2D`, `glGetTexImage`, `glCopyTexSubImage2D`, `vrenOverloadTexDataPointer`, and `vrenSetAllocFailCallback`.
+- [ ] **Extended texture helpers:** `glCompressedTexSubImage2D`, `glGetTexImage`, and `glCopyTexSubImage2D`.
 - [x] **Full mipmap support:** `glGenerateMipmap`, multi-level uploads (`level > 0`), and `GL_*_MIPMAP_*` sampler filtering.
 - [ ] **Dynamic loader & batching support:** `vrenGetProcAddress`, `glMultiDrawArrays`, `glDrawRangeElements`, `glBufferSubData`, and VAOs (`glGenVertexArrays` / `glBindVertexArray`).
 - [ ] **Optional OpenGL ES 1.1 Fixed-Function layer (`vren_ffp.c`):** Matrix stacks (`glMatrixMode`, `glPushMatrix`, `glLoadMatrixf`, `glOrthof`), legacy client pointers (`glVertexPointer`, `glTexCoordPointer`, `glColorPointer`, `glNormalPointer`), `glAlphaFunc`, `glTexEnv*`, `glFog*`, and `glLight*` backed by an internal Cg uber-shader.

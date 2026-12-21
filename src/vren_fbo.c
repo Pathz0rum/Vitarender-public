@@ -4,7 +4,7 @@
 
 /*
  * VitaRender Phase 1 Framebuffer (FBO) & Renderbuffer (RBO) Manager + glReadPixels.
- * Clean-room implementation directly over SceGxmRenderTarget, SceGxmColorSurface,
+ * Direct implementation over SceGxmRenderTarget, SceGxmColorSurface,
  * and SceGxmDepthStencilSurface.
  */
 

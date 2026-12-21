@@ -13,7 +13,7 @@ project(VitaRender C)
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -std=gnu11 -fsigned-char -mcpu=cortex-a9 -mtune=cortex-a9 -Wall -Wextra")
 set(CMAKE_C_FLAGS_RELEASE "-O2 -DNDEBUG")
 
-# --- libVitaRender.a (clean-room SceGxm runtime, public domain / Unlicense) ---
+# --- libVitaRender.a (independent SceGxm runtime, public domain / Unlicense) ---
 add_library(VitaRender STATIC
   src/vren_log.c
   src/vren_input.c

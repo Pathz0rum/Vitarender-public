@@ -8,7 +8,7 @@
 #include <psp2/io/stat.h>
 
 /*
- * Clean-room runtime Cg -> GXP compiler backed directly by SceShaccCg_stub
+ * Runtime Cg -> GXP compiler backed directly by SceShaccCg_stub
  * (loaded from ur0:data/libshacccg.suprx) and SceGxmShaderPatcher.
  * Direct integration with zero external shader wrappers.
  */
